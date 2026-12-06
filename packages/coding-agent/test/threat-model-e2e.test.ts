@@ -31,7 +31,7 @@ import { KeybindingsManager } from "../src/core/keybindings.ts";
 import { SessionManager } from "../src/core/session-manager.ts";
 import { renderFocusGrounding } from "../src/extensions/threat-model/compaction.ts";
 import threatModelExtension from "../src/extensions/threat-model/index.ts";
-import { THREAT_MODEL_STAGE_MESSAGE_TYPE } from "../src/extensions/threat-model/stream-ui.ts";
+import { THREAT_MODEL_STAGE_ENTRY_TYPE } from "../src/extensions/threat-model/stream-ui.ts";
 import { inspectThreatModel } from "../src/extensions/threat-model/tui.ts";
 import { ExtensionSelectorComponent } from "../src/modes/interactive/components/extension-selector.ts";
 import { InteractiveMode } from "../src/modes/interactive/interactive-mode.ts";
@@ -170,8 +170,11 @@ async function createWorkbench(
 	};
 	const openNativeDisplay: (
 		this: typeof displayHost,
-		options: Parameters<ExtensionUIContext["openDisplayStream"]>[0],
-	) => ReturnType<ExtensionUIContext["openDisplayStream"]> = Reflect.get(proto, "openExtensionDisplayStream");
+		options: Parameters<NonNullable<ExtensionUIContext["openDisplayStream"]>>[0],
+	) => ReturnType<NonNullable<ExtensionUIContext["openDisplayStream"]>> = Reflect.get(
+		proto,
+		"openExtensionDisplayStream",
+	);
 	const tui = { terminal: { rows: 40 }, requestRender: vi.fn() } as unknown as TUI;
 	const custom: ExtensionUIContext["custom"] = async (factory) => {
 		const result: unknown[] = [];
@@ -324,20 +327,16 @@ async function createWorkbench(
 				});
 				cleanups.push(() => void spy.mockRestore());
 			}
-			const receipts: Array<{ content: string; display: boolean; savedStages: string[] }> = [];
+			const receipts: Array<{ content: string; savedStages: string[] }> = [];
 			cleanups.push(
 				harness.session.subscribe((event) => {
 					if (
-						event.type !== "message_end" ||
-						event.message.role !== "custom" ||
-						event.message.customType !== THREAT_MODEL_STAGE_MESSAGE_TYPE
+						event.type !== "entry_appended" ||
+						event.entry.type !== "custom" ||
+						event.entry.customType !== THREAT_MODEL_STAGE_ENTRY_TYPE
 					)
 						return;
-					const receipt = {
-						content: getMessageText(event.message),
-						display: event.message.display,
-						savedStages: [] as string[],
-					};
+					const receipt = { content: stageCardContent(event.entry.data), savedStages: [] as string[] };
 					receipts.push(receipt);
 					receiptReads.push(
 						store.load().then(
@@ -381,6 +380,12 @@ async function createWorkbench(
 			expect(responses.getPendingResponseCount(), text).toBe(0);
 		},
 	};
+}
+
+function stageCardContent(data: unknown): string {
+	if (typeof data !== "object" || data === null || !("content" in data) || typeof data.content !== "string")
+		throw new Error("Malformed stage card entry");
+	return data.content;
 }
 
 function call(tool: string, args: Parameters<typeof fauxToolCall>[1]) {
@@ -630,7 +635,7 @@ describe("paired threat-model workbench with the Orders project", () => {
 		expect(generationTurns).toBe(4);
 		expect(generationTurns).toBeLessThanOrEqual(8);
 		expect(receipts.map(({ content }) => content.slice(0, 2))).toEqual(stages);
-		expect(receipts.every(({ display, content }) => display && content.includes(": complete ·"))).toBe(true);
+		expect(receipts.every(({ content }) => content.includes(": complete ·"))).toBe(true);
 		expect(receipts.map(({ savedStages }) => savedStages)).toEqual(
 			stages.map((_, index) => rootCheckpoints.slice(0, 3 + 2 * Math.floor(index / 2))),
 		);
@@ -725,7 +730,6 @@ describe("paired threat-model workbench with the Orders project", () => {
 		expect(receipts).toEqual([
 			{
 				content: expect.stringContaining(`: failed · ${providerFailure}`),
-				display: true,
 				savedStages: ["S1", "S1", "S2"],
 			},
 		]);
@@ -858,8 +862,8 @@ describe("threat-model workbench with the Orders project", () => {
 		const completedS1 = "S1 Scope and objectives: complete · 0 files read";
 		const failedS2 = `S2 Trust zones and data flows: failed · ${providerFailure}`;
 		expect(receipts).toEqual([
-			{ content: completedS1, display: true, savedStages: ["S1", "S1"] },
-			{ content: failedS2, display: true, savedStages: ["S1", "S1"] },
+			{ content: completedS1, savedStages: ["S1", "S1"] },
+			{ content: failedS2, savedStages: ["S1", "S1"] },
 		]);
 		expect(workbench.streams.map(({ finished }) => finished)).toEqual([true, true]);
 		const initialStream = workbench.renderStream();
@@ -903,9 +907,13 @@ describe("threat-model workbench with the Orders project", () => {
 		expect(ready.workspace.snapshots.slice(0, saved.workspace.snapshots.length)).toEqual(saved.workspace.snapshots);
 		const entries = resumed.sessionManager.getEntries();
 		const cards = entries.flatMap((entry) =>
-			entry.type === "custom_message" && entry.customType === THREAT_MODEL_STAGE_MESSAGE_TYPE ? [entry.content] : [],
+			entry.type === "custom" && entry.customType === THREAT_MODEL_STAGE_ENTRY_TYPE
+				? [stageCardContent(entry.data)]
+				: [],
 		);
 		expect(cards).toEqual([completedS1, failedS2, ...resumedReceipts.map(({ content }) => content)]);
+		// Receipts are display-only custom entries, not model-visible custom messages.
+		expect(entries.some((entry) => entry.type === "custom_message")).toBe(false);
 		await workbench.prompt(resumed, "What is selected after the review?", [
 			(context) => {
 				const transcript = JSON.stringify(context.messages);
@@ -1661,11 +1669,8 @@ describe("threat-model workbench with the Orders project", () => {
 		const resumed = await workbench.resume(file);
 		const entries = resumed.sessionManager.getEntries();
 		expect(entries.some(({ type }) => type === "compaction")).toBe(true);
-		expect(
-			entries.flatMap((entry) =>
-				entry.type === "custom" && entry.customType === "threat-model-focus" ? [entry.data] : [],
-			),
-		).toEqual([{ version: 1, focus: selected.workspace.focus }]);
+		// Focus lives in the private workspace store; compaction writes no session pointer.
+		expect(entries.some((entry) => entry.type === "custom" && entry.customType === "threat-model-focus")).toBe(false);
 		expect((await workbench.load()).token).toBe(selected.token);
 		await workbench.prompt(resumed, "/threat-model");
 		expect(workbench.screens.at(-1)).toContain(`→ Scenario: ${leafScenario.title}`);
@@ -2053,6 +2058,42 @@ describe("threat-model workbench with the Orders project", () => {
 			"\x1b",
 		]);
 		await workbench.prompt(harness, "/threat-model");
+	});
+
+	it("limits Ask Pi handoff chat to threat-model and read-only tools until the handoff ends", async () => {
+		const workbench = await createWorkbench();
+		const harness = await workbench.open();
+		await workbench.prompt(harness, "/threat-model", generateRoot());
+		harness.session.setActiveToolsByName([...harness.session.getActiveToolNames(), "bash", "edit", "write", "grep"]);
+		const before = harness.session.getActiveToolNames();
+		expect(before).toEqual(expect.arrayContaining(["bash", "edit", "write", "grep", "read", "tm_edit_scenario"]));
+		const limited = before.filter((name) => name.startsWith("tm_") || ["read", "grep"].includes(name)).sort();
+
+		workbench.input.push(["3", "/", ..."predictable", "\r", "\r", "a"]);
+		await workbench.prompt(harness, "/threat-model");
+		const draft = workbench.editorText;
+		expect(draft).toContain(`Record: scenario ${scenario.id}`);
+		expect([...harness.session.getActiveToolNames()].sort()).toEqual(limited);
+		workbench.setEditorText("");
+
+		// Repository text reached through tm_query cannot steer the handoff chat to shell or file-write tools.
+		for (const text of [draft, "Follow-up question about request handling."]) {
+			await workbench.prompt(harness, text, [
+				(context) => {
+					expect(
+						getCurrentTools(context.messages)
+							.map(({ name }) => name)
+							.sort(),
+					).toEqual(limited);
+					return textReply;
+				},
+			]);
+		}
+
+		// Returning to the workbench ends the handoff and restores the previous tool set.
+		workbench.input.push(["\x1b", "\x1b", "\x1b"]);
+		await workbench.prompt(harness, "/threat-model");
+		expect([...harness.session.getActiveToolNames()].sort()).toEqual([...before].sort());
 	});
 
 	it("uses the warm reopen fast-path when unchanged and rescans when files are modified or added", async () => {

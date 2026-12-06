@@ -13,15 +13,18 @@ import type {
 import {
 	BusinessObjectiveSchema,
 	buildRepoMap,
+	type ControlObservation,
 	ControlObservationSchema,
 	createSourceEvidence,
 	DataFlowSchema,
 	type Evidence,
 	getScopeContext,
+	type ImpactAssessment,
 	ImpactAssessmentSchema,
 	isModelingToolAllowed,
 	isWorkspaceSourcePath,
 	type ManifestScan,
+	type MitigationPriority,
 	MitigationPrioritySchema,
 	mergeWorkspaceRegeneration,
 	prioritizeMitigation,
@@ -30,6 +33,7 @@ import {
 	ScopeSchema,
 	sanitizeToolResult,
 	type ThreatModelWorkspace,
+	type ThreatScenario,
 	ThreatScenarioSchema,
 	TrustZoneSchema,
 	type WorkspaceRegenerationPatch,
@@ -42,6 +46,7 @@ import {
 	architectureShardPrompts,
 	type DraftPass,
 	type GeneratedStage,
+	type PromptCoverage,
 	pairedStages,
 	passSystemPrompt,
 	stageSystemPrompt,
@@ -221,8 +226,16 @@ export type StageProgressEvent =
 	| { kind: "stage-metrics"; stage: GeneratedStage; metrics: StageMetrics }
 	| { kind: "stage-start"; stage: GeneratedStage; scopeId: string; round: number; maxRounds: number }
 	| { kind: "text-delta"; stage: GeneratedStage; delta: string }
-	| { kind: "tool-call"; stage: GeneratedStage; name: StageTool }
-	| { kind: "tool-result"; stage: GeneratedStage; name: StageTool; ok: boolean; summary: ToolSummary }
+	/** toolCallId is a host-assigned display correlation, never the provider's call ID. */
+	| { kind: "tool-call"; stage: GeneratedStage; name: StageTool; toolCallId: string }
+	| {
+			kind: "tool-result";
+			stage: GeneratedStage;
+			name: StageTool;
+			toolCallId: string;
+			ok: boolean;
+			summary: ToolSummary;
+	  }
 	| {
 			kind: "stage-complete";
 			stage: GeneratedStage;
@@ -334,7 +347,10 @@ export async function draftThreatModelStage(
 	options: DraftStageOptions,
 	ctx: Pick<ExtensionContext, "model" | "modelRegistry">,
 ): Promise<ThreatModelWorkspace> {
-	return (await runDraft(options, ctx)).first;
+	const target = coverageTarget(options.stage);
+	// Targeted regeneration stays one request: a target it cannot show stays stale and is offered again.
+	if (!target || options.targetIds?.length) return (await runDraft(options, ctx)).first;
+	return (await draftWithCoverage(options, ctx, target)).first;
 }
 
 export function supportsPairedDrafts(model: Model<Api> | undefined): boolean {
@@ -348,59 +364,80 @@ export function supportsPairedDrafts(model: Model<Api> | undefined): boolean {
 type DraftPassOptions = Omit<DraftStageOptions, "stage" | "targetIds"> & { pass: DraftPass; manifests: ManifestScan };
 type DraftContext = Pick<ExtensionContext, "model" | "modelRegistry">;
 type PairedDraft = { first: ThreatModelWorkspace; second: ThreatModelWorkspace };
+type DraftOutcome = {
+	first: ThreatModelWorkspace;
+	second?: ThreatModelWorkspace;
+	shown: PromptCoverage;
+	filesRead: number;
+};
 
 export async function draftThreatModelPass(options: DraftPassOptions, ctx: DraftContext): Promise<PairedDraft> {
 	const stage = pairedStages[options.pass][0];
-	if (supportsPairedDrafts(ctx.model)) {
-		if (options.pass === "A1") {
-			const shards = planArchitectureShards(options);
-			if (shards) return draftArchitectureShards({ ...options, stage }, ctx, options, shards);
-		} else if (options.pass === "A2") {
-			const batches = planRiskBatches(options);
-			if (batches) return draftRiskBatches({ ...options, stage }, ctx, options, batches);
-		}
-	}
-	const result = await runDraft({ ...options, stage }, ctx, options);
+	const target = coverageTarget(stage, options.pass);
+	const result = target
+		? await draftWithCoverage({ ...options, stage }, ctx, target, options)
+		: await runDraft({ ...options, stage }, ctx, options);
 	if (!result.second) throw new StageFailure("TM_STAGE_FAILED");
 	return { first: result.first, second: result.second };
 }
 
 type ArchitectureShard = { flowIds: Set<string>; scenarioIds: Set<string> };
-type ArchitectureReferences = ArchitectureShard & { controlIds: Set<string>; newScenarioIds?: Set<string> };
+type ArchitectureReferences = ArchitectureShard & {
+	controlIds: Set<string>;
+	/** Flow IDs the request showed; a hidden association is retained rather than treated as removed. */
+	visibleFlowIds: ReadonlySet<string>;
+	newScenarioIds?: Set<string>;
+};
 type RiskBatch = { scenarioIds: Set<string> };
-type RiskReferences = RiskBatch & { impactIds: Set<string>; mitigationIds: Set<string> };
+type RiskReferences = RiskBatch & { controlIds: Set<string>; impactIds: Set<string>; mitigationIds: Set<string> };
+
+const coverageCollections = {
+	S3: "scenarios",
+	S4: "controlObservations",
+	S5: "impactAssessments",
+	S6: "mitigationPriorities",
+} as const;
+type CoverageStage = keyof typeof coverageCollections;
+type CoverageRecord = ThreatModelWorkspace["records"][(typeof coverageCollections)[CoverageStage]][number];
+/**
+ * Every scoped scenario must appear in a request before the stage completes, since later records hang off it; a
+ * scenario that a request's byte budget omits is planned again. Architecture drafts also deal scoped flows across
+ * their batches; A1 assigns every flow to a request, while a standalone S3 batches only when its scenarios need it.
+ */
+type CoverageTarget = { kind: "architecture" | "risk"; first: CoverageStage; second?: CoverageStage };
+
+function coverageTarget(stage: GeneratedStage, pass?: DraftPass): CoverageTarget | undefined {
+	if (pass === "A1") return { kind: "architecture", first: "S3", second: "S4" };
+	if (pass === "A2") return { kind: "risk", first: "S5", second: "S6" };
+	if (pass) return undefined;
+	if (stage === "S3") return { kind: "architecture", first: stage };
+	if (stage === "S4" || stage === "S5" || stage === "S6") return { kind: "risk", first: stage };
+	return undefined;
+}
 
 function compareArchitectureIds(a: { id: string }, b: { id: string }): number {
 	return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
 }
 
-const maxArchitectureShards = 4;
-// Match the prompt row limits. Do not add a request for an excerpt that misses just one or two rows.
-const architectureRowsPerShard = 10;
-const minArchitectureShardRows = architectureRowsPerShard + 3;
-const maxRiskBatches = 4;
-const riskRowsPerBatch = 10;
+// Match the prompt row limits; one architecture request shows up to two more rows before batching.
+const coverageRowsPerBatch = 10;
+const architectureRequestRows = coverageRowsPerBatch + 2;
+const coverageBatchesPerWave = 4;
+// A hard ceiling on requests for one stage or pass. A larger scope fails visibly instead of saving partial coverage.
+const maxCoverageBatches = 16;
 
-function planArchitectureShards({
-	workspace,
-	surveyGraph,
-	scopeId,
-	signal,
-}: DraftPassOptions): ArchitectureShard[] | undefined {
-	if (signal.aborted) return;
-	const { scenarios, dataFlows, controlObservations, evidence } = workspace.records;
-	if (scenarios.length < minArchitectureShardRows && dataFlows.length < minArchitectureShardRows) return;
+/** Every scoped row the stage must show to the provider before it may complete, in planning order. */
+function coverageInventory(
+	{ workspace, surveyGraph, scopeId }: DraftStageOptions,
+	kind: CoverageTarget["kind"],
+): { flows: string[]; scenarios: string[] } {
+	const { scenarios, controlObservations, evidence } = workspace.records;
 	const scopedScenarios = scenarios.filter((row) => row.scopeId === scopeId);
+	const scenarioIds = [...scopedScenarios].sort(compareArchitectureIds).map(({ id }) => id);
+	if (kind === "risk") return { flows: [], scenarios: scenarioIds };
 	const { dataFlows: scopedFlows } = getScopeContext(
 		surveyGraph ? { ...workspace, flowGraph: surveyGraph } : workspace,
 		scopeId,
-	);
-	const rows = Math.max(scopedScenarios.length, scopedFlows.length);
-	if (rows < minArchitectureShardRows) return;
-	const count = Math.min(maxArchitectureShards, Math.ceil(rows / architectureRowsPerShard));
-	const shards = Array.from(
-		{ length: count },
-		(): ArchitectureShard => ({ flowIds: new Set(), scenarioIds: new Set() }),
 	);
 	const controlsByScenario = new Map<string, (typeof controlObservations)[number][]>();
 	for (const obs of controlObservations) {
@@ -427,7 +464,7 @@ function planArchitectureShards({
 			return !observations?.length || observations.some(({ state }) => state === "unknown");
 		});
 	};
-	// Rank critical flows (trust-boundary crossings, unknown/unverified posture, unverified source) before slicing.
+	// Rank critical flows (trust-boundary crossings, unknown/unverified posture, unverified source) into the first batches.
 	const rankedFlows = [...scopedFlows].sort((a, b) => {
 		const boundaryDelta = Number(b.sourceZoneId !== b.targetZoneId) - Number(a.sourceZoneId !== a.targetZoneId);
 		if (boundaryDelta !== 0) return boundaryDelta;
@@ -439,188 +476,227 @@ function planArchitectureShards({
 		if (sourceDelta !== 0) return sourceDelta;
 		return compareArchitectureIds(a, b);
 	});
-	// Select the bounded inventory before projection, independent of stored row order and completion timing.
-	const limit = count * architectureRowsPerShard;
-	for (const [index, { id }] of rankedFlows.slice(0, limit).entries()) shards[index % count].flowIds.add(id);
-	for (const [index, { id }] of [...scopedScenarios].sort(compareArchitectureIds).slice(0, limit).entries())
-		shards[index % count].scenarioIds.add(id);
-	return shards;
+	return { flows: rankedFlows.map(({ id }) => id), scenarios: scenarioIds };
 }
 
-function planRiskBatches({ workspace, scopeId, signal }: DraftPassOptions): RiskBatch[] | undefined {
-	if (signal.aborted) return;
-	const scopedScenarios = workspace.records.scenarios.filter((row) => row.scopeId === scopeId);
-	if (scopedScenarios.length <= riskRowsPerBatch) return;
-	const count = Math.min(maxRiskBatches, Math.ceil(scopedScenarios.length / riskRowsPerBatch));
-	const batches = Array.from({ length: count }, (): RiskBatch => ({ scenarioIds: new Set() }));
-	const limit = count * riskRowsPerBatch;
-	for (const [index, { id }] of [...scopedScenarios].sort(compareArchitectureIds).slice(0, limit).entries()) {
-		batches[index % count].scenarioIds.add(id);
-	}
+/** Deal the next rows round-robin into at most four batches, independent of stored order and completion timing. */
+function planCoverageWave(
+	remaining: { flows: readonly string[]; scenarios: readonly string[] },
+	slots: number,
+	flowsRequired: boolean,
+): ArchitectureShard[] {
+	const rows = Math.max(flowsRequired ? remaining.flows.length : 0, remaining.scenarios.length);
+	const count = Math.min(coverageBatchesPerWave, slots, Math.ceil(rows / coverageRowsPerBatch));
+	const batches = Array.from(
+		{ length: count },
+		(): ArchitectureShard => ({ flowIds: new Set(), scenarioIds: new Set() }),
+	);
+	const limit = count * coverageRowsPerBatch;
+	for (const [index, id] of remaining.flows.slice(0, limit).entries()) batches[index % count].flowIds.add(id);
+	for (const [index, id] of remaining.scenarios.slice(0, limit).entries()) batches[index % count].scenarioIds.add(id);
 	return batches;
 }
 
-async function draftArchitectureShards(
+/**
+ * Draft a stage or pass until every scoped row has been shown to the provider at least once.
+ * A scope that one request cannot show is processed in further waves of bounded parallel batches;
+ * each batch keeps the per-request round, call, token, and wall limits, each wave has its own wall limit,
+ * and the total is capped at maxCoverageBatches. A result that leaves a row unshown is never returned.
+ */
+async function draftWithCoverage(
 	options: DraftStageOptions,
 	ctx: DraftContext,
-	paired: Pick<DraftPassOptions, "pass" | "manifests">,
-	shards: readonly ArchitectureShard[],
-): Promise<PairedDraft> {
-	const { signal, stage, workspace } = options;
+	target: CoverageTarget,
+	paired?: Pick<DraftPassOptions, "pass" | "manifests">,
+): Promise<{ first: ThreatModelWorkspace; second?: ThreatModelWorkspace }> {
+	const { signal, stage, workspace, scopeId } = options;
+	const pass = paired?.pass;
 	const failed = new AbortController();
-	const deadline = AbortSignal.timeout(stageWallMs);
-	const runSignal = AbortSignal.any([signal, failed.signal, deadline]);
-	const cacheSessionId = `tm-A1-${randomBytes(16).toString("hex")}`;
+	const live = AbortSignal.any([signal, failed.signal]);
+	let deadline: AbortSignal | undefined;
+	const cacheSessionId = pass === "A1" ? `tm-A1-${randomBytes(16).toString("hex")}` : undefined;
 	let sharedAuth: ReturnType<typeof resolveStageAuth> | undefined;
-	const auth = (model: Model<Api>) => {
-		sharedAuth ??= resolveStageAuth(ctx, model, runSignal);
-		return sharedAuth;
-	};
 	let visibleScope = "";
 	let failure: unknown;
+	let terminal = false;
 	const metrics: StageMetrics = { turns: 0, toolCalls: 0, retries: 0, cacheRequested: "none" };
 	const emit = (event: StageProgressEvent) => {
+		if (terminal) return;
+		if (event.kind === "stage-error" || event.kind === "stage-complete") terminal = true;
 		try {
 			options.onProgress?.(event);
 		} catch {
 			// Display cannot affect the pass or its transaction.
 		}
 	};
-	const run = async (shard: ArchitectureShard, index: number): Promise<PairedDraft> => {
-		try {
-			const draft = await runDraft(
+	try {
+		const inventory = coverageInventory(options, target.kind);
+		const flowsRequired = pass === "A1";
+		const required = new Set([...(flowsRequired ? inventory.flows : []), ...inventory.scenarios]);
+		const covered = new Set<string>();
+		const assigned = new Set<string>();
+		const remaining = () => ({
+			flows: inventory.flows.filter((id) => !assigned.has(id)),
+			scenarios: inventory.scenarios.filter((id) => !covered.has(id)),
+		});
+		const cover = ({ shown }: DraftOutcome, flowIds: Iterable<string>) => {
+			for (const id of flowIds) {
+				assigned.add(id);
+				if (required.has(id)) covered.add(id);
+			}
+			// A withheld ID is excluded by redaction policy, not by size; retrying cannot show it.
+			for (const id of [...shown.scenarioIds, ...shown.withheldScenarioIds]) if (required.has(id)) covered.add(id);
+		};
+		let firstWs = workspace;
+		let secondWs = workspace;
+		const firstRows = new Map<string, CoverageRecord>();
+		const secondRows = new Map<string, CoverageRecord>();
+		const apply = (base: ThreatModelWorkspace, outcomes: readonly DraftOutcome[]) => {
+			const contribution = coverageContributions(base, target, outcomes);
+			const firstPatch = coveragePatch(target.first, scopeId, contribution.first, contribution.evidence);
+			try {
+				const nextFirst = mergeWorkspaceRegeneration(firstWs, firstPatch);
+				if (target.second) {
+					const secondPatch = coveragePatch(target.second, scopeId, contribution.second);
+					secondWs = mergeWorkspaceRegeneration(mergeWorkspaceRegeneration(secondWs, firstPatch), secondPatch);
+				}
+				firstWs = nextFirst;
+			} catch {
+				throw new StageFailure("TM_STAGE_REF_INVALID");
+			}
+			for (const row of contribution.first) firstRows.set(row.id, row);
+			for (const row of contribution.second) secondRows.set(row.id, row);
+		};
+		let batches = 0;
+		let filesRead = 0;
+		const rows = Math.max(flowsRequired ? inventory.flows.length : 0, inventory.scenarios.length);
+		if (rows <= (target.kind === "architecture" ? architectureRequestRows : coverageRowsPerBatch)) {
+			// The common case keeps one request and its exact progress; completion waits for the coverage check.
+			const held: StageProgressEvent[] = [];
+			const outcome = await runDraft(
 				{
 					...options,
-					signal: runSignal,
 					onProgress(event) {
-						if (event.kind === "stage-start" && !runSignal.aborted) {
-							visibleScope = event.scopeId;
-							emit({ ...event, round: index + 1, maxRounds: shards.length });
-						} else if (event.kind === "stage-metrics") {
-							addBatchMetrics(metrics, event.metrics);
+						if (event.kind === "stage-metrics" || event.kind === "stage-complete") held.push(event);
+						else {
+							if (event.kind === "stage-start") visibleScope = event.scopeId;
+							if (event.kind === "stage-error") for (const prior of held.splice(0)) emit(prior);
+							emit(event);
 						}
 					},
 				},
 				ctx,
-				{ ...paired, shard, cacheSessionId, auth },
+				paired,
 			);
-			if (!draft.second) throw new StageFailure("TM_STAGE_FAILED");
-			return { first: draft.first, second: draft.second };
-		} catch (error) {
-			failure ??= error;
-			failed.abort();
-			throw error;
+			batches = 1;
+			cover(outcome, flowsRequired ? inventory.flows : outcome.shown.flowIds);
+			if (covered.size === required.size) {
+				for (const event of held) emit(event);
+				return { first: outcome.first, second: outcome.second };
+			}
+			for (const event of held) {
+				if (event.kind === "stage-metrics") addBatchMetrics(metrics, event.metrics);
+			}
+			filesRead += outcome.filesRead;
+			apply(workspace, [outcome]);
+		} else if (Math.ceil(rows / coverageRowsPerBatch) > maxCoverageBatches) {
+			throw new StageFailure("TM_STAGE_BUDGET_EXHAUSTED");
 		}
-	};
-	try {
-		// Let the first real request warm the shared short-lived prefix. Each shard has its own isolated transcript.
-		const first = await run(shards[0], 0);
-		runSignal.throwIfAborted();
-		const remaining = await Promise.allSettled(shards.slice(1).map((shard, index) => run(shard, index + 1)));
-		runSignal.throwIfAborted();
-		const ordered = [first, ...remaining.flatMap((result) => (result.status === "fulfilled" ? [result.value] : []))];
-		const merged = mergeArchitectureShards(workspace, options.scopeId, ordered);
+		// Let the first sharded A1 request warm the shared short-lived prefix before its siblings start.
+		let warm = pass === "A1";
+		while (covered.size < required.size) {
+			if (batches >= maxCoverageBatches) throw new StageFailure("TM_STAGE_BUDGET_EXHAUSTED");
+			const plan = planCoverageWave(remaining(), maxCoverageBatches - batches, flowsRequired);
+			const offset = batches;
+			const total = offset + plan.length;
+			batches = total;
+			const waveDeadline = AbortSignal.timeout(stageWallMs);
+			deadline = waveDeadline;
+			const waveSignal = AbortSignal.any([live, waveDeadline]);
+			const base = target.second ? secondWs : firstWs;
+			const run = async (batch: ArchitectureShard, index: number): Promise<DraftOutcome> => {
+				try {
+					return await runDraft(
+						{
+							...options,
+							workspace: base,
+							signal: waveSignal,
+							onProgress(event) {
+								if (event.kind === "stage-start" && !waveSignal.aborted) {
+									visibleScope = event.scopeId;
+									emit({ ...event, round: offset + index + 1, maxRounds: total });
+								} else if (event.kind === "stage-metrics") {
+									addBatchMetrics(metrics, event.metrics);
+								}
+							},
+						},
+						ctx,
+						{
+							...paired,
+							...(target.kind === "architecture"
+								? { shard: batch }
+								: { riskBatch: { scenarioIds: batch.scenarioIds } }),
+							cacheSessionId,
+							auth(model) {
+								sharedAuth ??= resolveStageAuth(ctx, model, waveSignal);
+								return sharedAuth;
+							},
+						},
+					);
+				} catch (error) {
+					failure ??= error;
+					failed.abort();
+					throw error;
+				}
+			};
+			const outcomes: DraftOutcome[] = [];
+			if (warm) {
+				outcomes.push(await run(plan[0], 0));
+				waveSignal.throwIfAborted();
+				warm = false;
+			}
+			const settled = await Promise.allSettled(
+				plan.slice(outcomes.length).map((batch, index) => run(batch, index + outcomes.length)),
+			);
+			waveSignal.throwIfAborted();
+			for (const result of settled) {
+				if (result.status === "rejected") throw failure ?? result.reason;
+				outcomes.push(result.value);
+			}
+			const before = covered.size;
+			for (const [index, outcome] of outcomes.entries()) {
+				cover(outcome, plan[index].flowIds);
+				filesRead += outcome.filesRead;
+			}
+			// A wave that shows no remaining row cannot make progress within the same limits.
+			if (covered.size === before) throw new StageFailure("TM_STAGE_BUDGET_EXHAUSTED");
+			apply(base, outcomes);
+		}
 		emit({ kind: "stage-metrics", stage, metrics });
-		runSignal.throwIfAborted();
+		live.throwIfAborted();
+		const counts = summarizeDraft(coveragePatch(target.first, scopeId, [...firstRows.values()]));
+		const pairedCounts = target.second
+			? summarizeDraft(coveragePatch(target.second, scopeId, [...secondRows.values()]))
+			: undefined;
 		emit({
 			kind: "stage-complete",
 			stage,
 			scopeId: visibleScope,
-			filesRead: 0,
-			summary: "Architecture drafts validated.",
-			counts: merged.counts,
-			pairedCounts: merged.pairedCounts,
+			filesRead,
+			summary:
+				pass === "A1"
+					? "Architecture drafts validated."
+					: pass === "A2"
+						? "Risk drafts validated."
+						: `Drafts validated in ${batches} batches; ${filesRead} source files read.`,
+			counts,
+			...(pairedCounts && { pairedCounts }),
 		});
-		return { first: merged.first, second: merged.second };
+		return { first: firstWs, second: target.second ? secondWs : undefined };
 	} catch (error) {
 		const reason = signal.aborted
 			? new StageFailure("TM_STAGE_CANCELLED")
-			: deadline.aborted
-				? new StageFailure("TM_STAGE_WALL_TIMEOUT")
-				: error instanceof StageFailure
-					? error
-					: failure instanceof StageFailure
-						? failure
-						: new StageFailure("TM_STAGE_FAILED");
-		emit({ kind: "stage-metrics", stage, metrics });
-		emit({ kind: "stage-error", stage, scopeId: visibleScope, reason: reason.code });
-		throw reason;
-	}
-}
-
-async function draftRiskBatches(
-	options: DraftStageOptions,
-	ctx: DraftContext,
-	paired: Pick<DraftPassOptions, "pass" | "manifests">,
-	batches: readonly RiskBatch[],
-): Promise<PairedDraft> {
-	const { signal, stage, workspace } = options;
-	const failed = new AbortController();
-	const deadline = AbortSignal.timeout(stageWallMs);
-	const runSignal = AbortSignal.any([signal, failed.signal, deadline]);
-	let sharedAuth: ReturnType<typeof resolveStageAuth> | undefined;
-	const auth = (model: Model<Api>) => {
-		sharedAuth ??= resolveStageAuth(ctx, model, runSignal);
-		return sharedAuth;
-	};
-	let visibleScope = "";
-	let failure: unknown;
-	const metrics: StageMetrics = { turns: 0, toolCalls: 0, retries: 0, cacheRequested: "none" };
-	const emit = (event: StageProgressEvent) => {
-		try {
-			options.onProgress?.(event);
-		} catch {
-			// Display cannot affect the pass or its transaction.
-		}
-	};
-	const run = async (riskBatch: RiskBatch, index: number): Promise<PairedDraft> => {
-		try {
-			const draft = await runDraft(
-				{
-					...options,
-					signal: runSignal,
-					onProgress(event) {
-						if (event.kind === "stage-start" && !runSignal.aborted) {
-							visibleScope = event.scopeId;
-							emit({ ...event, round: index + 1, maxRounds: batches.length });
-						} else if (event.kind === "stage-metrics") {
-							addBatchMetrics(metrics, event.metrics);
-						}
-					},
-				},
-				ctx,
-				{ ...paired, riskBatch, auth },
-			);
-			if (!draft.second) throw new StageFailure("TM_STAGE_FAILED");
-			return { first: draft.first, second: draft.second };
-		} catch (error) {
-			failure ??= error;
-			failed.abort();
-			throw error;
-		}
-	};
-	try {
-		const results = await Promise.allSettled(batches.map((batch, index) => run(batch, index)));
-		runSignal.throwIfAborted();
-		const ordered = results.flatMap((result) => (result.status === "fulfilled" ? [result.value] : []));
-		if (ordered.length !== batches.length) throw failure ?? new StageFailure("TM_STAGE_FAILED");
-		const merged = mergeRiskBatches(workspace, options.scopeId, ordered);
-		emit({ kind: "stage-metrics", stage, metrics });
-		runSignal.throwIfAborted();
-		emit({
-			kind: "stage-complete",
-			stage,
-			scopeId: visibleScope,
-			filesRead: 0,
-			summary: "Risk drafts validated.",
-			counts: merged.counts,
-			pairedCounts: merged.pairedCounts,
-		});
-		return { first: merged.first, second: merged.second };
-	} catch (error) {
-		const reason = signal.aborted
-			? new StageFailure("TM_STAGE_CANCELLED")
-			: deadline.aborted
+			: deadline?.aborted
 				? new StageFailure("TM_STAGE_WALL_TIMEOUT")
 				: error instanceof StageFailure
 					? error
@@ -649,77 +725,105 @@ function addBatchMetrics(total: StageMetrics, shard: StageMetrics): void {
 	if (cacheWrite !== undefined) usage.cacheWrite = (usage.cacheWrite ?? 0) + cacheWrite;
 }
 
-function collectContributions<T extends { id: string }>(before: readonly T[], after: readonly T[][]): T[] {
-	const prior = new Map(before.map((row) => [row.id, row]));
-	const added = new Map<string, T>();
-	for (const rows of after) {
-		for (const row of rows) {
-			if (isDeepStrictEqual(row, prior.get(row.id))) continue;
-			const other = added.get(row.id);
-			// Never let one independent proposal silently replace another proposal's canonical record.
-			if (other && !isDeepStrictEqual(other, row)) throw new StageFailure("TM_STAGE_REF_INVALID");
-			if (!other) added.set(row.id, row);
+function stageRecords(workspace: ThreatModelWorkspace, stage: CoverageStage): readonly CoverageRecord[] {
+	return workspace.records[coverageCollections[stage]];
+}
+
+function coveragePatch(
+	stage: CoverageStage,
+	scopeId: string,
+	rows: CoverageRecord[],
+	evidence: Evidence[] = [],
+): WorkspaceRegenerationPatch {
+	switch (stage) {
+		case "S3":
+			return { stage, scopeId, records: { scenarios: rows as ThreatScenario[], evidence } };
+		case "S4":
+			return { stage, scopeId, records: { controlObservations: rows as ControlObservation[], evidence } };
+		case "S5":
+			return { stage, scopeId, records: { impactAssessments: rows as ImpactAssessment[], evidence } };
+		case "S6":
+			return { stage, scopeId, records: { mitigationPriorities: rows as MitigationPriority[], evidence } };
+	}
+}
+
+/** Rewrite a record's own ID and reference fields through a per-batch rename map. */
+function renameReferences(row: CoverageRecord, renames: ReadonlyMap<string, string>): CoverageRecord {
+	const renamed = structuredClone(row);
+	for (const [field, value] of Object.entries(renamed)) {
+		if (field !== "id" && !/Ids?$/.test(field)) continue;
+		if (typeof value === "string") Reflect.set(renamed, field, renames.get(value) ?? value);
+		else if (Array.isArray(value))
+			Reflect.set(
+				renamed,
+				field,
+				value.map((id: string) => renames.get(id) ?? id),
+			);
+	}
+	return renamed;
+}
+
+function uniqueRecordId(id: string, reserved: ReadonlySet<string>): string {
+	// reserved is finite, so one of the first reserved.size + 1 candidates is free.
+	for (let index = 2; index <= reserved.size + 2; index++) {
+		const suffix = `-${index}`;
+		const candidate = `${id.slice(0, 220 - suffix.length)}${suffix}`;
+		if (!reserved.has(candidate)) return candidate;
+	}
+	throw new StageFailure("TM_STAGE_REF_INVALID");
+}
+
+/**
+ * Collect each batch's changes against the shared wave base, in plan order. Parallel batches cannot see each other's
+ * new records, so two batches may mint one ID for different records. The later batch's record gets the next free
+ * deterministic suffix, and that batch's own references follow it. Revisions of one saved record never merge silently.
+ */
+function coverageContributions(
+	base: ThreatModelWorkspace,
+	target: CoverageTarget,
+	outcomes: readonly DraftOutcome[],
+): { first: CoverageRecord[]; second: CoverageRecord[]; evidence: Evidence[] } {
+	const recordIds = (workspace: ThreatModelWorkspace) =>
+		Object.values(workspace.records).flatMap((rows) => rows.map(({ id }) => id));
+	const reserved = new Set([
+		...recordIds(base),
+		...outcomes.flatMap(({ first, second }) => recordIds(second ?? first)),
+	]);
+	const stages = target.second ? [target.first, target.second] : [target.first];
+	const added = stages.map(() => new Map<string, CoverageRecord>());
+	const evidence = new Map<string, Evidence>();
+	const priorEvidence = new Map(base.records.evidence.map((item) => [item.id, item]));
+	for (const outcome of outcomes) {
+		const renames = new Map<string, string>();
+		for (const [index, stage] of stages.entries()) {
+			const draft = index === 0 ? outcome.first : (outcome.second ?? outcome.first);
+			const prior = new Map(stageRecords(base, stage).map((row) => [row.id, row]));
+			for (const proposed of stageRecords(draft, stage)) {
+				if (isDeepStrictEqual(proposed, prior.get(proposed.id))) continue;
+				let row = renameReferences(proposed, renames);
+				const other = added[index].get(row.id);
+				if (other && !isDeepStrictEqual(other, row)) {
+					if (prior.has(row.id)) throw new StageFailure("TM_STAGE_REF_INVALID");
+					const id = uniqueRecordId(row.id, reserved);
+					reserved.add(id);
+					renames.set(row.id, id);
+					row = renameReferences(row, renames);
+				}
+				if (!added[index].has(row.id)) added[index].set(row.id, row);
+			}
+		}
+		for (const item of (outcome.second ?? outcome.first).records.evidence) {
+			if (isDeepStrictEqual(item, priorEvidence.get(item.id))) continue;
+			const other = evidence.get(item.id);
+			if (other && !isDeepStrictEqual(other, item)) throw new StageFailure("TM_STAGE_REF_INVALID");
+			evidence.set(item.id, item);
 		}
 	}
-	return [...added.values()];
-}
-
-function mergeArchitectureShards(
-	workspace: ThreatModelWorkspace,
-	scopeId: string,
-	shards: readonly PairedDraft[],
-): PairedDraft & { counts: DraftSummary; pairedCounts: DraftSummary } {
-	const scenarios = collectContributions(
-		workspace.records.scenarios,
-		shards.map(({ first }) => first.records.scenarios),
-	);
-	const controlObservations = collectContributions(
-		workspace.records.controlObservations,
-		shards.map(({ second }) => second.records.controlObservations),
-	);
-	const firstPatch: WorkspaceRegenerationPatch = { stage: "S3", scopeId, records: { scenarios } };
-	const secondPatch: WorkspaceRegenerationPatch = { stage: "S4", scopeId, records: { controlObservations } };
-	try {
-		const first = mergeWorkspaceRegeneration(workspace, firstPatch);
-		const second = mergeWorkspaceRegeneration(first, secondPatch);
-		return {
-			first,
-			second,
-			counts: summarizeDraft(firstPatch),
-			pairedCounts: summarizeDraft(secondPatch),
-		};
-	} catch {
-		throw new StageFailure("TM_STAGE_REF_INVALID");
-	}
-}
-
-function mergeRiskBatches(
-	workspace: ThreatModelWorkspace,
-	scopeId: string,
-	batches: readonly PairedDraft[],
-): PairedDraft & { counts: DraftSummary; pairedCounts: DraftSummary } {
-	const impactAssessments = collectContributions(
-		workspace.records.impactAssessments,
-		batches.map(({ first }) => first.records.impactAssessments),
-	);
-	const mitigationPriorities = collectContributions(
-		workspace.records.mitigationPriorities,
-		batches.map(({ second }) => second.records.mitigationPriorities),
-	);
-	const firstPatch: WorkspaceRegenerationPatch = { stage: "S5", scopeId, records: { impactAssessments } };
-	const secondPatch: WorkspaceRegenerationPatch = { stage: "S6", scopeId, records: { mitigationPriorities } };
-	try {
-		const first = mergeWorkspaceRegeneration(workspace, firstPatch);
-		const second = mergeWorkspaceRegeneration(first, secondPatch);
-		return {
-			first,
-			second,
-			counts: summarizeDraft(firstPatch),
-			pairedCounts: summarizeDraft(secondPatch),
-		};
-	} catch {
-		throw new StageFailure("TM_STAGE_REF_INVALID");
-	}
+	return {
+		first: [...added[0].values()],
+		second: [...(added[1]?.values() ?? [])],
+		evidence: [...evidence.values()],
+	};
 }
 
 async function resolveStageAuth(ctx: DraftContext, model: Model<Api>, signal: AbortSignal) {
@@ -735,13 +839,15 @@ async function resolveStageAuth(ctx: DraftContext, model: Model<Api>, signal: Ab
 async function runDraft(
 	options: DraftStageOptions,
 	ctx: DraftContext,
-	paired?: Pick<DraftPassOptions, "pass" | "manifests"> & {
+	paired?: Partial<Pick<DraftPassOptions, "pass" | "manifests">> & {
+		/** Restrict the request to these scoped flows and scenarios (A1, or a standalone S3 batch). */
 		shard?: ArchitectureShard;
+		/** Restrict the request to these scoped scenarios (A2, or a standalone S4–S6 batch). */
 		riskBatch?: RiskBatch;
 		cacheSessionId?: string;
 		auth?: (model: Model<Api>) => ReturnType<typeof resolveStageAuth>;
 	},
-): Promise<{ first: ThreatModelWorkspace; second?: ThreatModelWorkspace }> {
+): Promise<DraftOutcome> {
 	const { model } = ctx;
 	const { stage, scopeId, workspace, signal } = options;
 	const wall = new AbortController();
@@ -835,7 +941,7 @@ async function runDraft(
 				: scopedFiles;
 		const surveyed = options.surveyGraph ? { ...workspace, flowGraph: options.surveyGraph } : workspace;
 		const repoMap =
-			paired?.pass === "D1"
+			paired?.pass === "D1" && paired.manifests
 				? buildRepoMap(surveyed.flowGraph, paired.manifests, {
 						scopeId,
 						allowedFiles: files.allowed,
@@ -885,28 +991,32 @@ async function runDraft(
 				: surveyed;
 		let ioEdgeIds: ReadonlySet<string>;
 		let referenceIds: ReadonlySet<string>;
+		let shown: PromptCoverage;
 		let messages: Message[];
 		if (pass === "A1" && shard) {
 			const sharded = architectureShardPrompts(surveyed, scopeId, shard, secrets, files.allowed, { nonce });
 			ioEdgeIds = new Set();
 			referenceIds = sharded.referenceIds;
+			shown = sharded.shown;
 			// Split shared scope context (message 0, cached prefix) from shard-specific flows/scenarios (message 1).
 			messages = [
 				{ role: "user", content: sharded.sharedText, timestamp: Date.now() },
 				{ role: "user", content: sharded.shardText, timestamp: Date.now() },
 			];
 		} else {
+			// A standalone S3 batch keeps the full scope context so links from other scenarios still place its flows.
 			const prompt = stageUserPrompt(
-				projection,
+				shard ? surveyed : projection,
 				scopeId,
 				pass === "D1" ? "S2" : pass === "A1" ? "S4" : stage,
 				options.targetIds ?? [],
 				secrets,
 				files.allowed,
-				{ nonce, pass, repoMap },
+				{ nonce, pass, repoMap, ...(shard && { batch: shard }) },
 			);
 			ioEdgeIds = prompt.ioEdgeIds;
 			referenceIds = prompt.referenceIds;
+			shown = prompt.shown;
 			// Some adapters coalesce adjacent user turns. Keep one valid inventory frame on the wire.
 			messages = [{ role: "user", content: prompt.base + prompt.suffix, timestamp: Date.now() }];
 		}
@@ -916,6 +1026,16 @@ async function runDraft(
 		const deliveredLines = new Set<string>();
 		const filesRead = new Set<string>();
 		const seenCallIds = new Set<string>();
+		// Provider call IDs stay in this provider context; progress gets a stable host-assigned ID per call.
+		const progressCallIds = new Map<string, string>();
+		const progressCallId = (id: string) => {
+			let assigned = progressCallIds.get(id);
+			if (!assigned) {
+				assigned = `tm-call-${progressCallIds.size + 1}`;
+				progressCallIds.set(id, assigned);
+			}
+			return assigned;
+		};
 		let flushing = false;
 		const output = createProgressText(secrets, (delta) => emit({ kind: "text-delta", stage, delta }, flushing));
 		const instructions = pass ? passSystemPrompt(pass) : stageSystemPrompt(stage);
@@ -1060,7 +1180,7 @@ async function runDraft(
 			let commitFailure: DraftRejection | undefined;
 			const [commit] = calls;
 			if (calls.length === 1 && commit.name === commitName) {
-				emit({ kind: "tool-call", stage, name: "tm_commit_stage" });
+				emit({ kind: "tool-call", stage, name: "tm_commit_stage", toolCallId: progressCallId(commit.id) });
 				runSignal.throwIfAborted();
 				try {
 					if (commit.argumentsError !== undefined)
@@ -1079,9 +1199,18 @@ async function runDraft(
 						architecture: shard && {
 							...shard,
 							controlIds: new Set(projection.records.controlObservations.map(({ id }) => id)),
+							visibleFlowIds: pass
+								? referenceIds
+								: new Set([
+										...shown.flowIds,
+										...projection.records.scenarios
+											.filter(({ id }) => shown.scenarioIds.has(id))
+											.flatMap(({ dataFlowIds }) => dataFlowIds),
+									]),
 						},
 						riskBatch: riskBatch && {
 							...riskBatch,
+							controlIds: new Set(projection.records.controlObservations.map(({ id }) => id)),
 							impactIds: new Set(projection.records.impactAssessments.map(({ id }) => id)),
 							mitigationIds: new Set(projection.records.mitigationPriorities.map(({ id }) => id)),
 						},
@@ -1107,6 +1236,7 @@ async function runDraft(
 						kind: "tool-result",
 						stage,
 						name: "tm_commit_stage",
+						toolCallId: progressCallId(commit.id),
 						ok: true,
 						summary: {
 							kind: "draft-validated",
@@ -1126,7 +1256,7 @@ async function runDraft(
 						counts: first.counts,
 						...(second && { pairedCounts: second.counts }),
 					});
-					return { first: first.next, second: second?.next };
+					return { first: first.next, second: second?.next, shown, filesRead: filesRead.size };
 				} catch (error) {
 					runSignal.throwIfAborted();
 					if (!(error instanceof DraftRejection)) {
@@ -1135,6 +1265,7 @@ async function runDraft(
 								kind: "tool-result",
 								stage,
 								name: "tm_commit_stage",
+								toolCallId: progressCallId(commit.id),
 								ok: false,
 								summary: { kind: "draft-rejected" },
 							});
@@ -1155,7 +1286,8 @@ async function runDraft(
 				const displayName = name === commitName ? "tm_commit_stage" : pass === "D1" ? "tm_read_slice" : name;
 				if (!stageTool(displayName)) continue;
 				seenCallIds.add(id);
-				if (name !== commitName || calls.length !== 1) emit({ kind: "tool-call", stage, name: displayName });
+				if (name !== commitName || calls.length !== 1)
+					emit({ kind: "tool-call", stage, name: displayName, toolCallId: progressCallId(id) });
 				let safeArguments: ToolCall["arguments"] = {};
 				let reply: ToolReply = rejectedTool("TM_STAGE_SCHEMA_INVALID", "Use the supplied tool schema.");
 				let summary: ToolSummary = { kind: "invalid-request" };
@@ -1229,7 +1361,14 @@ async function runDraft(
 					retryNext = true;
 					if (name !== commitName) discoveryFailures.add(reply.code);
 				}
-				emit({ kind: "tool-result", stage, name: displayName, ok: reply.ok, summary });
+				emit({
+					kind: "tool-result",
+					stage,
+					name: displayName,
+					toolCallId: progressCallId(id),
+					ok: reply.ok,
+					summary,
+				});
 				replayArgs.set(id, safeArguments);
 				replies.push({
 					role: "toolResult",
@@ -2146,7 +2285,11 @@ function commitDraft(
 				}
 				// A bounded projection is not authority to remove associations that were not supplied to the shard.
 				for (const id of old?.dataFlowIds ?? []) {
-					if (!architecture.flowIds.has(id) || !referenceIds?.has(id)) scenario.dataFlowIds.push(id);
+					if (
+						!scenario.dataFlowIds.includes(id) &&
+						(!architecture.flowIds.has(id) || !architecture.visibleFlowIds.has(id))
+					)
+						scenario.dataFlowIds.push(id);
 				}
 			}
 		}
@@ -2164,6 +2307,14 @@ function commitDraft(
 	if (riskBatch) {
 		const outsideBatch = () =>
 			new DraftRejection("TM_STAGE_REF_INVALID", "Use only scenarios and records in this batch.");
+		if (patch.stage === "S4") {
+			const previous = new Set(workspace.records.controlObservations.map(({ id }) => id));
+			for (const { id, scenarioId } of patch.records.controlObservations ?? []) {
+				if ((previous.has(id) && !riskBatch.controlIds.has(id)) || !riskBatch.scenarioIds.has(scenarioId)) {
+					throw outsideBatch();
+				}
+			}
+		}
 		if (patch.stage === "S5") {
 			const previous = new Set(workspace.records.impactAssessments.map(({ id }) => id));
 			for (const { id, scenarioId } of patch.records.impactAssessments ?? []) {

@@ -275,6 +275,7 @@ describe("defensive threat-model stage drafts", () => {
 			kind: "tool-result",
 			stage: "S2",
 			name: "tm_commit_stage",
+			toolCallId: expect.stringMatching(/^tm-call-\d+$/),
 			ok: true,
 			summary: { kind: "draft-validated", counts: { stage: "S2", zones: 0, flows: 2, boundaries: 2 } },
 		});
@@ -310,6 +311,7 @@ describe("defensive threat-model stage drafts", () => {
 				kind: "tool-result",
 				stage: "S1",
 				name: "tm_list_files",
+				toolCallId: "tm-call-1",
 				ok: true,
 				summary: { kind: "file-page", count: 0, offset: 1, truncated: false },
 			},
@@ -317,6 +319,7 @@ describe("defensive threat-model stage drafts", () => {
 				kind: "tool-result",
 				stage: "S1",
 				name: "tm_read_slice",
+				toolCallId: "tm-call-2",
 				ok: false,
 				summary: { kind: "read-rejected", reason: "outside-scope" },
 			},
@@ -324,6 +327,7 @@ describe("defensive threat-model stage drafts", () => {
 				kind: "tool-result",
 				stage: "S1",
 				name: "tm_read_slice",
+				toolCallId: "tm-call-3",
 				ok: true,
 				summary: { kind: "source-range", file, line: 1, endLine: 1 },
 			},
@@ -331,6 +335,7 @@ describe("defensive threat-model stage drafts", () => {
 				kind: "tool-result",
 				stage: "S1",
 				name: "tm_commit_stage",
+				toolCallId: "tm-call-4",
 				ok: true,
 				summary: { kind: "draft-validated", counts: { stage: "S1", scopes: 0, objectives: 0 } },
 			},
@@ -383,6 +388,7 @@ describe("defensive threat-model stage drafts", () => {
 			kind: "tool-result",
 			stage: "S2",
 			name: "tm_read_slice",
+			toolCallId: expect.stringMatching(/^tm-call-\d+$/),
 			ok: true,
 			summary: { kind: "source-range", file, line: 1, endLine: 1, clamped: true },
 		});
@@ -1037,6 +1043,46 @@ function openArchitectureRun(host: Fixture, labels: string[], controller: AbortC
 	};
 }
 
+function untrustedFrame(text: string): string[] {
+	const frame = /\[UNTRUSTED DATA ([a-f0-9]+)\]\n([\s\S]+)\n\[END UNTRUSTED DATA \1\]$/.exec(text);
+	if (!frame) throw new Error("Missing inventory frame");
+	return (JSON.parse(frame[2]) as { scenarios: Array<{ id: string }> }).scenarios.map(({ id }) => id);
+}
+
+/** Answer each request with a draft built from the scenario IDs its inventory actually showed. */
+function respondPerScenario(host: Fixture, draft: (scenarioIds: string[]) => ToolCall) {
+	host.stream.mockImplementation((_model, context) => {
+		host.requests.push(structuredClone(context));
+		const stream = createAssistantMessageEventStream();
+		stream.end(tools(draft(untrustedFrame(getMessageText(context.messages[0])))));
+		return stream;
+	});
+}
+
+function impactFor(scenarioId: string) {
+	return {
+		id: `impact:${scenarioId}`,
+		scenarioId,
+		objectiveIds: [],
+		level: "moderate",
+		consequence: "Receipt retention gap could delay audits.",
+		evidenceIds: [],
+	};
+}
+
+function mitigationFor(scenarioId: string) {
+	return {
+		id: `mitigation:${scenarioId}`,
+		scenarioId,
+		controlObservationIds: [],
+		impactAssessmentIds: [`impact:${scenarioId}`],
+		recommendation: "Document and enforce retention windows.",
+		priority: "unranked",
+		rationale: "Reduces audit exposure for this scenario.",
+		evidenceIds: [],
+	};
+}
+
 describe("defensive threat-model paired drafts", () => {
 	it("returns at most 48 scoped discovery pointers without source bodies, credentials, or evidence IDs", async () => {
 		const host = await fixture();
@@ -1314,10 +1360,11 @@ describe("defensive threat-model paired drafts", () => {
 		expect(host.stream.mock.calls[0][2]?.sessionId).toBeUndefined();
 	});
 
-	it("caps A1 at four disjoint ten-row shard inventories", async () => {
+	it("drafts A1 in four disjoint ten-row shards, then covers the remainder in a further wave", async () => {
 		const host = await architectureFixture(45);
 		const before = structuredClone(host.workspace);
-		script(host, ...["intake", "index", "archive", "review"].map((label) => architectureDraft(host, label)));
+		const labels = ["intake", "index", "archive", "review", "remainder"];
+		script(host, ...labels.map((label) => architectureDraft(host, label)));
 		const { first, second } = await host.runPass("A1");
 		const sharedContexts = new Set<string>();
 		const shown = host.requests.map(({ messages }) => {
@@ -1331,16 +1378,31 @@ describe("defensive threat-model paired drafts", () => {
 			return scenarios.map(({ id }) => id);
 		});
 		expect(sharedContexts.size).toBe(1);
-		const selected = before.records.scenarios
-			.map(({ id }) => id)
-			.sort()
-			.slice(0, 40);
-		expect(shown).toEqual(
+		const sorted = before.records.scenarios.map(({ id }) => id).sort();
+		const selected = sorted.slice(0, 40);
+		expect(shown.slice(0, 4)).toEqual(
 			Array.from({ length: 4 }, (_, shard) => selected.filter((_, index) => index % 4 === shard)),
 		);
+		// No saved scenario is silently dropped: the five rows past the first wave get their own bounded request.
+		expect(shown.slice(4)).toEqual([sorted.slice(40)]);
+		expect(new Set(shown.flat()).size).toBe(45);
 		for (const draft of [first, second]) {
 			expect(draft.records.scenarios.slice(0, 45)).toEqual(before.records.scenarios);
+			expect(draft.records.scenarios.slice(45).map(({ id }) => id)).toEqual(
+				labels.map((label) => `draft:receipt-${label}`),
+			);
 		}
+		expect(second.records.controlObservations.map(({ scenarioId }) => scenarioId)).toEqual(
+			labels.map((label) => `draft:receipt-${label}`),
+		);
+		expect(host.progress.filter(({ kind }) => kind === "stage-start").map((event) => event)).toMatchObject(
+			labels.map((_, index) => ({ round: index + 1 })),
+		);
+		expect(host.progress.at(-1)).toMatchObject({
+			kind: "stage-complete",
+			counts: { stage: "S3", scenarios: 5 },
+			pairedCounts: { stage: "S4", controls: 5 },
+		});
 		expect(host.workspace).toEqual(before);
 	});
 
@@ -1576,6 +1638,163 @@ describe("defensive threat-model paired drafts", () => {
 		expect(host.workspace).toEqual(before);
 	});
 
+	it("covers every scenario of a 55-scenario scope in A2 with a further bounded wave", async () => {
+		const host = await architectureFixture(55);
+		const before = structuredClone(host.workspace);
+		respondPerScenario(host, (ids) =>
+			fauxToolCall("tm_commit_stage", {
+				status: "draft",
+				s5: { records: { impactAssessments: ids.map(impactFor) } },
+				s6: { records: { mitigationPriorities: ids.map(mitigationFor) } },
+			}),
+		);
+		const { first, second } = await host.runPass("A2");
+		// Four ten-row batches, then two batches for the remaining fifteen; never a silent 40-row cap.
+		const batches = host.requests.map(({ messages }) => untrustedFrame(getMessageText(messages[0])));
+		expect(batches.map((ids) => ids.length)).toEqual([10, 10, 10, 10, 8, 7]);
+		const ids = before.records.scenarios.map(({ id }) => id).sort();
+		expect(batches.flat().sort()).toEqual(ids);
+		expect(first.records.impactAssessments.map(({ scenarioId }) => scenarioId).sort()).toEqual(ids);
+		expect(first.records.mitigationPriorities).toEqual([]);
+		expect(second.records.impactAssessments).toEqual(first.records.impactAssessments);
+		expect(second.records.mitigationPriorities.map(({ scenarioId }) => scenarioId).sort()).toEqual(ids);
+		expect(host.progress.filter(({ kind }) => kind === "stage-complete")).toHaveLength(1);
+		expect(host.progress.at(-1)).toMatchObject({
+			kind: "stage-complete",
+			counts: { stage: "S5", impacts: 55 },
+			pairedCounts: { stage: "S6" },
+		});
+		expect(host.workspace).toEqual(before);
+	});
+
+	it("covers every scenario in standalone S4 batches instead of the first ten", async () => {
+		const host = await architectureFixture(25);
+		const before = structuredClone(host.workspace);
+		respondPerScenario(host, (ids) =>
+			commit({
+				controlObservations: ids.map((scenarioId) => ({
+					id: `control:${scenarioId}`,
+					scenarioId,
+					control: "Retention policy review",
+					state: "present",
+					rationale: "The repository says this is audited.",
+					evidenceIds: [],
+				})),
+			}),
+		);
+		const next = await host.run({ stage: "S4" });
+		const batches = host.requests.map(({ messages }) => untrustedFrame(getMessageText(messages[0])));
+		expect(batches.map((ids) => ids.length)).toEqual([9, 8, 8]);
+		expect(new Set(batches.flat())).toEqual(new Set(before.records.scenarios.map(({ id }) => id)));
+		for (const request of host.requests) {
+			expect(request.tools?.map(({ name }) => name)).toEqual(["tm_commit_stage", "tm_list_files", "tm_read_slice"]);
+		}
+		expect(next.records.controlObservations.map(({ scenarioId }) => scenarioId).sort()).toEqual(
+			before.records.scenarios.map(({ id }) => id).sort(),
+		);
+		// No excerpt was read, so a claimed state stays unknown.
+		expect(new Set(next.records.controlObservations.map(({ state }) => state))).toEqual(new Set(["unknown"]));
+		expect(host.progress.at(-1)).toMatchObject({
+			kind: "stage-complete",
+			counts: { stage: "S4", controls: 25, unknowns: 25 },
+			summary: "Drafts validated in 3 batches; 0 source files read.",
+		});
+		expect(host.workspace).toEqual(before);
+	});
+
+	it("fails a scope beyond the batch ceiling before any request instead of saving partial coverage", async () => {
+		const host = await architectureFixture(161);
+		const before = structuredClone(host.workspace);
+		await expect(host.runPass("A2")).rejects.toMatchObject(new StageFailure("TM_STAGE_BUDGET_EXHAUSTED"));
+		expect(host.stream).not.toHaveBeenCalled();
+		expect(host.progress.map(({ kind }) => kind)).toEqual(["stage-metrics", "stage-error"]);
+		expect(host.progress.at(-1)).toMatchObject({ reason: "TM_STAGE_BUDGET_EXHAUSTED" });
+		expect(host.workspace).toEqual(before);
+	});
+
+	it("fails rather than completes when a scenario cannot fit any bounded request", async () => {
+		const host = await architectureFixture(1);
+		const [scenario] = host.workspace.records.scenarios;
+		scenario.architecturalAssumptions = Array.from({ length: 20 }, (_, index) => `${index} ${"a".repeat(800)}`);
+		const before = structuredClone(host.workspace);
+		script(host, tools(commit()), tools(commit()));
+		await expect(host.run({ stage: "S4" })).rejects.toMatchObject(new StageFailure("TM_STAGE_BUDGET_EXHAUSTED"));
+		// One ordinary request, then one batch for the omitted row alone; no progress ends the stage.
+		expect(host.stream).toHaveBeenCalledTimes(2);
+		expect(host.progress.map(({ kind }) => kind)).not.toContain("stage-complete");
+		expect(host.progress.at(-1)).toMatchObject({ kind: "stage-error", reason: "TM_STAGE_BUDGET_EXHAUSTED" });
+		expect(host.workspace).toEqual(before);
+	});
+
+	it("does not retry a scenario whose ID redaction always withholds", async () => {
+		const host = await architectureFixture(0);
+		host.workspace.records.scenarios = [receiptScenario(host, "draft:session-token:expiry")];
+		script(
+			host,
+			tools(fauxToolCall("tm_commit_stage", { status: "draft", s5: { records: {} }, s6: { records: {} } })),
+		);
+		await host.runPass("A2");
+		expect(host.stream).toHaveBeenCalledOnce();
+		expect(untrustedFrame(getMessageText(host.requests[0].messages[0]))).toEqual([]);
+		expect(host.progress.at(-1)).toMatchObject({ kind: "stage-complete" });
+	});
+
+	it("renames a new ID that two parallel A1 shards mint for different records, with its links", async () => {
+		const host = await architectureFixture(31);
+		const before = structuredClone(host.workspace);
+		const shared = (title: string, control: string) =>
+			tools(
+				fauxToolCall("tm_commit_stage", {
+					status: "draft",
+					s3: { records: { scenarios: [{ ...receiptScenario(host, "draft:receipt-shared"), title }] } },
+					s4: {
+						records: {
+							controlObservations: [
+								{
+									id: "control:receipt-shared",
+									scenarioId: "draft:receipt-shared",
+									control,
+									state: "unknown",
+									rationale: "The inventory did not establish the policy.",
+									evidenceIds: [],
+								},
+							],
+						},
+					},
+				}),
+			);
+		script(
+			host,
+			shared("Retention window", "Retention review"),
+			shared("Deletion window", "Deletion review"),
+			architectureDraft(host, "archive"),
+			architectureDraft(host, "index"),
+		);
+		const { first, second } = await host.runPass("A1");
+		// Both drafts are kept after one paid round per shard, without a collision failure or a repair request.
+		expect(host.stream).toHaveBeenCalledTimes(4);
+		expect(first.records.scenarios.slice(31).map(({ id, title }) => [id, title])).toEqual([
+			["draft:receipt-shared", "Retention window"],
+			["draft:receipt-shared-2", "Deletion window"],
+			["draft:receipt-archive", "Receipt retention"],
+			["draft:receipt-index", "Receipt retention"],
+		]);
+		expect(
+			second.records.controlObservations.map(({ id, scenarioId, control }) => [id, scenarioId, control]),
+		).toEqual([
+			["control:receipt-shared", "draft:receipt-shared", "Retention review"],
+			["control:receipt-shared-2", "draft:receipt-shared-2", "Deletion review"],
+			["control:receipt-archive", "draft:receipt-archive", "Retention policy review"],
+			["control:receipt-index", "draft:receipt-index", "Retention policy review"],
+		]);
+		expect(host.progress.at(-1)).toMatchObject({
+			kind: "stage-complete",
+			counts: { stage: "S3", scenarios: 4 },
+			pairedCounts: { stage: "S4", controls: 4 },
+		});
+		expect(host.workspace).toEqual(before);
+	});
+
 	it("ranks trust-boundary and unknown-posture flows ahead of verified same-zone flows before A1 sharding", async () => {
 		const host = await fixture();
 		const [zoneA, zoneB] = host.workspace.records.trustZones;
@@ -1657,19 +1876,23 @@ describe("defensive threat-model paired drafts", () => {
 			},
 		];
 		host.workspace.records.dataFlows.push(...criticalFlows);
-		script(host, ...["s1", "s2", "s3", "s4"].map((label) => architectureDraft(host, label)));
+		script(host, ...["s1", "s2", "s3", "s4", "s5"].map((label) => architectureDraft(host, label)));
 		await host.runPass("A1");
-		const shownFlowIds = host.requests.flatMap(({ messages }) => {
+		const shownFlowIds = host.requests.map(({ messages }) => {
 			const frame = /\[UNTRUSTED DATA ([a-f0-9]+)\]\n([\s\S]+)\n\[END UNTRUSTED DATA \1\]$/.exec(
 				getMessageText(messages[1]),
 			);
 			const parsed = JSON.parse(frame?.[2] ?? "{}") as { dataFlows: Array<{ id: string }> };
 			return parsed.dataFlows.map(({ id }) => id);
 		});
-		expect(shownFlowIds).toHaveLength(40);
-		expect(shownFlowIds).toContain("flow:zzz-boundary-1");
-		expect(shownFlowIds).toContain("flow:zzz-boundary-2");
-		expect(shownFlowIds).toContain("flow:zzz-unknown-1");
+		const firstWave = shownFlowIds.slice(0, 4).flat();
+		expect(firstWave).toHaveLength(40);
+		expect(firstWave).toContain("flow:zzz-boundary-1");
+		expect(firstWave).toContain("flow:zzz-boundary-2");
+		expect(firstWave).toContain("flow:zzz-unknown-1");
+		// The five lowest-ranked flows are still drafted, in a second wave.
+		expect(shownFlowIds).toHaveLength(5);
+		expect(new Set(shownFlowIds.flat())).toEqual(new Set(host.workspace.records.dataFlows.map(({ id }) => id)));
 	});
 
 	it("allows tabs in grep and newlines in draft prose, excludes truncated batch reads from filesRead, and formats stream-ui paired summaries", async () => {
@@ -1801,19 +2024,21 @@ describe("defensive threat-model paired drafts", () => {
 			}),
 		});
 		const display = createThreatModelStageDisplay(mockUi, "S1")!;
-		display.onProgress({ kind: "tool-call", stage: "S1", name: "tm_read_slice" });
+		display.onProgress({ kind: "tool-call", stage: "S1", name: "tm_read_slice", toolCallId: "read" });
 		display.onProgress({
 			kind: "tool-result",
 			stage: "S1",
 			name: "tm_read_slice",
+			toolCallId: "read",
 			ok: true,
 			summary: { kind: "read-batch" },
 		});
-		display.onProgress({ kind: "tool-call", stage: "S1", name: "tm_commit_stage" });
+		display.onProgress({ kind: "tool-call", stage: "S1", name: "tm_commit_stage", toolCallId: "commit" });
 		display.onProgress({
 			kind: "tool-result",
 			stage: "S1",
 			name: "tm_commit_stage",
+			toolCallId: "commit",
 			ok: true,
 			summary: {
 				kind: "draft-validated",
