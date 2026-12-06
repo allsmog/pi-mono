@@ -96,14 +96,16 @@ describe("project flow server", () => {
 		await expect(startFlowServer(join(directory, "package.json"))).rejects.toThrow("directory");
 	});
 
-	it("drains an in-progress scan before reporting that the server is closed", async () => {
+	it("aborts an in-progress scan and settles it before reporting that the server is closed", async () => {
 		const { server } = await fixture();
+		const before = server.graph;
 		let scanFinished = false;
 		const scan = server.rescan().finally(() => {
 			scanFinished = true;
 		});
 		await server.close();
 		expect(scanFinished).toBe(true);
-		expect(await scan).toBe(server.graph);
+		await expect(scan).rejects.toThrow("closed");
+		expect(server.graph).toBe(before);
 	});
 });

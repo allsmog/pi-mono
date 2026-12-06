@@ -1,12 +1,11 @@
 /** Bounded, local static overview: recognizable I/O call sites and separate import dependencies. */
-import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { type BigIntStats, constants, type Dirent } from "node:fs";
 import { lstat, open, opendir, realpath } from "node:fs/promises";
 import { basename, dirname, extname, join, posix, resolve } from "node:path";
-import { promisify } from "node:util";
-import { isWorkspaceSourcePath } from "@earendil-works/pi-threat-model";
+import { isWorkspaceSourceDirectory, isWorkspaceSourcePath } from "@earendil-works/pi-threat-model";
 import ignore, { type Ignore } from "ignore";
+import { readGitMetadata } from "./git-metadata.ts";
 import type { FlowEdge, FlowEvidence, FlowGraph, FlowNode } from "./types.ts";
 
 interface ImportReference {
@@ -36,6 +35,11 @@ interface SourceFile {
 	ioHits: IoHit[];
 }
 
+interface SourceCandidate {
+	path: string;
+	language: string;
+}
+
 interface Manifest {
 	directory: string;
 	name?: string;
@@ -56,17 +60,48 @@ interface ConcurrencyLimiter {
 	run<T>(task: () => Promise<T>): Promise<T>;
 }
 
+type SkipReason = "oversized" | "encoding" | "unreadable";
+
+interface BoundedRead {
+	content: string;
+	bytes: number;
+}
+
+type DirectoryListing =
+	| { status: "unreadable" }
+	| { status: "too-large" }
+	| {
+			status: "listed";
+			entries: Dirent[];
+			truncated: boolean;
+			ignoreFiles: (BoundedRead | undefined)[];
+			ignoreError: boolean;
+	  };
+
+type SourceRead = { status: "read"; file: SourceFile; bytes: number } | { status: "skipped"; reason?: SkipReason };
+
 interface ScanState {
 	options: QuickAnalysisOptions;
 	root: string;
 	io: ConcurrencyLimiter;
 	verifiedDirs: Set<string>;
+	candidates: SourceCandidate[];
 	files: SourceFile[];
 	manifests: Manifest[];
 	warnings: Set<string>;
+	skipped: Map<SkipReason, number>;
+	stopped: boolean;
 	bytes: number;
 	directories: number;
 	entries: number;
+}
+
+class SkippedFileError extends Error {
+	readonly reason: SkipReason;
+	constructor(reason: SkipReason) {
+		super(reason);
+		this.reason = reason;
+	}
 }
 
 const MAX_FILES = 15_000;
@@ -74,6 +109,8 @@ const MAX_BYTES = 128 * 1024 * 1024;
 const MAX_DIRECTORIES = 10_000;
 const MAX_ENTRIES = 250_000;
 const MAX_ENTRIES_PER_DIRECTORY = 8_192;
+// A directory is sorted before truncation; beyond this size it is skipped instead of holding every name in memory.
+const MAX_LISTED_ENTRIES_PER_DIRECTORY = 262_144;
 const MAX_DEPTH = 32;
 const IO_CONCURRENCY = 24;
 const FILE_BYTE_LIMIT = { source: 256 * 1024, manifest: 256 * 1024, ignore: 128 * 1024 } as const;
@@ -96,14 +133,12 @@ const SOURCE_LANGUAGES: Readonly<Record<string, string>> = {
 	".rs": "Rust",
 };
 const SOURCE_EXTENSIONS = Object.keys(SOURCE_LANGUAGES);
+// Dependency, cache, test and documentation directories are excluded at any depth.
 const EXCLUDED_DIRECTORIES = new Set([
 	"node_modules",
+	"bower_components",
+	"jspm_packages",
 	"vendor",
-	"dist",
-	"build",
-	"out",
-	"target",
-	"coverage",
 	"__pycache__",
 	"venv",
 	"test",
@@ -118,9 +153,74 @@ const EXCLUDED_DIRECTORIES = new Set([
 	"__generated__",
 	"docs",
 	"examples",
+]);
+// Build-output and scratch names are excluded only beside a project or package manifest; `src/build/` is source.
+const PACKAGE_ROOT_EXCLUDED_DIRECTORIES = new Set([
+	"dist",
+	"build",
+	"out",
+	"target",
+	"coverage",
 	"tmp",
 	"temp",
 	"logs",
+]);
+// .js files may contain JSX; TypeScript only allows it in .tsx because `<T>value` is a type assertion.
+const JSX_EXTENSIONS = new Set([".tsx", ".jsx", ".js", ".mjs", ".cjs"]);
+const FS_MODULES = new Set([
+	"fs",
+	"node:fs",
+	"fs/promises",
+	"node:fs/promises",
+	"fs-extra",
+	"fs-extra/esm",
+	"graceful-fs",
+	"original-fs",
+]);
+const SERVER_MODULES = new Set([
+	// Node.js
+	"http",
+	"https",
+	"http2",
+	"net",
+	"node:http",
+	"node:https",
+	"node:http2",
+	"node:net",
+	"express",
+	"fastify",
+	"koa",
+	"@koa/router",
+	"koa-router",
+	"@hapi/hapi",
+	"hapi",
+	"restify",
+	"polka",
+	"hono",
+	"@hono/node-server",
+	"elysia",
+	"h3",
+	"connect",
+	"micro",
+	"@nestjs/core",
+	"@nestjs/common",
+	// Python
+	"flask",
+	"fastapi",
+	"aiohttp",
+	"sanic",
+	"starlette",
+	"bottle",
+	"tornado",
+	"django",
+	// Rust
+	"axum",
+	"hyper",
+	"actix_web",
+	"warp",
+	"rocket",
+	"tide",
+	"poem",
 ]);
 const REGEX_PRECEDING_KEYWORDS = new Set([
 	"return",
@@ -139,6 +239,18 @@ const REGEX_PRECEDING_KEYWORDS = new Set([
 	"do",
 	"default",
 ]);
+const ROUTE_METHODS = "(?:get|post|put|patch|delete|options|head|all|route)";
+// Route registration on an app/router-like receiver, e.g. `app.get(`, `router.post(`, `@app.route(`.
+const ROUTE_RECEIVER_CALL = new RegExp(
+	`\\b(?:app|application|router|server|srv|api|routes?|fastify|blueprint|bp|web|[A-Za-z_$][\\w$]*(?:App|Router|Server|Api|API|Routes?))\\s*\\.\\s*${ROUTE_METHODS}\\s*\\(`,
+);
+const ROUTE_METHOD_CALL = new RegExp(`\\.\\s*${ROUTE_METHODS}\\s*\\(`);
+// Any receiver qualifies when the first argument is a literal URL path, e.g. `instance.get("/health", ...)`.
+const ROUTE_PATH_ARGUMENT = new RegExp(`\\.\\s*${ROUTE_METHODS}\\s*\\(\\s*["'\`]/`);
+// `.exec(` is also RegExp#exec, so it counts only on a database-like receiver or beside SQL text.
+const DATABASE_EXEC_CALL =
+	/\b(?:db|database|sqlite3?|conn|connection|con|cursor|cur|executor|sql|stmt|statement|tx|trx|transaction|pool|[A-Za-z_$][\w$]*(?:Db|DB|Database|Sqlite|SQLite|Conn|Connection|Cursor|Executor|Sql|SQL|Stmt|Statement|Transaction))\s*\.\s*exec\s*\(/;
+const SQL_STATEMENT = /\b(?:SELECT|INSERT|UPDATE|DELETE|CREATE|DROP|ALTER|REPLACE|PRAGMA|WITH)\b/;
 const QUOTED_SECRET_ASSIGNMENT =
 	/(["']?(?:[A-Za-z0-9_$-]*(?:api[_-]?key|access[_-]?key|secret(?:[_-]?key)?|private[_-]?key|signing[_-]?key|token|password|passwd|authorization|cookie|credential)[A-Za-z0-9_$-]*)["']?\s*[:=]\s*)(["'`])(?:\\.|(?!\2)[\s\S])*?\2/gi;
 const QUERY_SECRET_PARAM =
@@ -148,9 +260,8 @@ const AUTH_SCHEME_VALUE = /\b((?:Bearer|Basic)\s+)[A-Za-z0-9._~+/=-]{6,}/gi;
 const PROVIDER_SECRET_TOKEN =
 	/\b(?:(?:sk-(?:ant-|proj-)?|gh[pousr]_|github_pat_|xox[baprs]-|glpat-|npm_|hf_|pypi-|(?:sk|pk|rk)_(?:live|test)_)[A-Za-z0-9_-]{12,}|(?:AKIA|ASIA)[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{20,})\b/g;
 const PRIVATE_KEY_HEADER = /-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY(?: BLOCK)?-----/gi;
-const executeFile = promisify(execFile);
 
-/** Analyze source beneath root without executing project code or contacting external services. */
+/** Analyze source beneath root without executing project code, Git, or contacting external services. */
 export async function analyzeProject(root: string, options: QuickAnalysisOptions = {}): Promise<FlowGraph> {
 	options.signal?.throwIfAborted();
 	const startedAt = performance.now();
@@ -161,19 +272,25 @@ export async function analyzeProject(root: string, options: QuickAnalysisOptions
 		root: projectRoot,
 		io: createLimiter(IO_CONCURRENCY, options.signal),
 		verifiedDirs: new Set([projectRoot]),
+		candidates: [],
 		files: [],
 		manifests: [],
+		skipped: new Map(),
+		stopped: false,
 		bytes: 0,
 		directories: 0,
 		entries: 0,
 		warnings: new Set([
 			"Static heuristic analysis, not runtime tracing or taint analysis. Detected means a recognizable source pattern; inferred connections need review.",
 			"Imports are dependency edges, not proof that data flows between components. Dynamic dispatch, aliases, generated code and template expressions may be missed.",
-			"Scans TypeScript, JavaScript, Python and Rust. Conventional test/generated filenames, test/example/docs/build directories, hidden paths, secret-named files and symlinks are excluded; .gitignore, .ignore and .pi-flowignore are honored. Inline tests and unusually named generated code may remain.",
+			"Scans TypeScript, JavaScript, Python and Rust. Conventional test/generated filenames, dependency/test/example/docs directories, build-output directories beside a project or package manifest, hidden paths, secret-named files and symlinks are excluded; .gitignore, .ignore and .pi-flowignore are honored. Inline tests and unusually named generated code may remain.",
 		]),
 	};
 	const metadataPromise = options.mode === "predigest" ? undefined : readGitMetadata(projectRoot);
-	await scanDirectory("", [], state);
+	// Traversal order alone decides which files fit the limits, so truncated scans are reproducible.
+	await walkDirectory("", [], startListing("", state), state);
+	await readSources(state);
+	reportSkippedFiles(state);
 	state.files.sort((left, right) => compareText(left.path, right.path));
 	state.manifests.sort((left, right) => compareText(left.directory, right.directory));
 	const nodes = groupComponents(state);
@@ -272,68 +389,96 @@ function createLimiter(limit: number, signal?: AbortSignal): ConcurrencyLimiter 
 	};
 }
 
-function scanLimitReached(state: ScanState): boolean {
-	if (state.files.length < MAX_FILES && state.bytes < MAX_BYTES && state.entries < MAX_ENTRIES) return false;
+function stopAtScanLimit(state: ScanState): void {
+	state.stopped = true;
 	state.warnings.add(
-		"Scan limit reached: at most 15,000 source files, 128 MiB of file contents and 250,000 directory entries are inspected. This overview is partial.",
+		"Scan limit reached: at most 15,000 source files, 128 MiB of file contents and 250,000 directory entries are inspected, in sorted path order. This overview is partial.",
 	);
+}
+
+function addScannedBytes(state: ScanState, bytes: number): boolean {
+	if (state.bytes + bytes > MAX_BYTES) {
+		stopAtScanLimit(state);
+		return false;
+	}
+	state.bytes += bytes;
 	return true;
 }
 
-async function scanDirectory(directory: string, inherited: IgnoreScope[], state: ScanState): Promise<void> {
+function startListing(directory: string, state: ScanState): Promise<DirectoryListing> {
+	// Listings are prefetched concurrently; an abort is rethrown by the traversal that awaits it.
+	return state.io.run(() => listDirectory(directory, state)).catch((): DirectoryListing => ({ status: "unreadable" }));
+}
+
+/** Depth-first traversal in sorted name order; only directory listings are prefetched in parallel. */
+async function walkDirectory(
+	directory: string,
+	inherited: IgnoreScope[],
+	listing: Promise<DirectoryListing>,
+	state: ScanState,
+): Promise<void> {
 	state.options.signal?.throwIfAborted();
-	if (scanLimitReached(state)) return;
+	if (state.stopped) return;
 	if (state.directories >= MAX_DIRECTORIES || (directory && directory.split("/").length > MAX_DEPTH)) {
 		state.warnings.add("Directory depth or count limit reached. This overview is partial.");
 		return;
 	}
 	state.directories++;
-	const listed = await state.io.run(() => listDirectory(join(state.root, directory), state));
-	if (!listed) return;
-
-	let scopes = inherited;
-	if (listed.ignoreNames.length > 0) {
-		const rules = ignore();
-		let addedRules = false;
-		const ignoreContents = await Promise.all(
-			listed.ignoreNames.map(async (name) => {
-				try {
-					const path = directory ? `${directory}/${name}` : name;
-					return await state.io.run(() => readBounded(path, "ignore", state));
-				} catch {
-					state.warnings.add(
-						`Could not read ignore rules in ${directory || "."}; built-in exclusions still apply.`,
-					);
-					return undefined;
-				}
-			}),
+	const listed = await listing;
+	state.options.signal?.throwIfAborted();
+	if (listed.status === "unreadable") {
+		state.warnings.add("Skipped a directory that could not be read at its project path.");
+		return;
+	}
+	if (listed.status === "too-large") {
+		state.warnings.add(
+			`Skipped a directory with more than ${MAX_LISTED_ENTRIES_PER_DIRECTORY.toLocaleString("en-US")} entries.`,
 		);
-		for (const content of ignoreContents) {
-			if (content !== undefined && hasIgnoreRules(content)) {
-				rules.add(content);
-				addedRules = true;
-			}
-		}
-		if (addedRules) scopes = [...inherited, { directory, rules }];
+		return;
+	}
+	if (listed.truncated) {
+		state.warnings.add(
+			"Directories with more than 8,192 entries were scanned partially: only their first 8,192 names in sorted order were inspected.",
+		);
 	}
 
+	let scopes = inherited;
+	if (listed.ignoreError) {
+		state.warnings.add(`Could not read ignore rules in ${directory || "."}; built-in exclusions still apply.`);
+	}
+	const rules = ignore();
+	let addedRules = false;
+	for (const file of listed.ignoreFiles) {
+		if (!file) continue;
+		if (!addScannedBytes(state, file.bytes)) return;
+		if (hasIgnoreRules(file.content)) {
+			rules.add(file.content);
+			addedRules = true;
+		}
+	}
+	if (addedRules) scopes = [...inherited, { directory, rules }];
+
+	const isPackageRoot =
+		directory === "" || listed.entries.some((entry) => entry.isFile() && MANIFEST_FILES.has(entry.name));
 	const subdirectories: string[] = [];
 	const manifestFiles: string[] = [];
-	const sourceCandidates: { path: string; language: string }[] = [];
 
 	for (const entry of listed.entries) {
-		state.options.signal?.throwIfAborted();
-		if (scanLimitReached(state)) break;
-		if (entry.isSymbolicLink() || entry.name.startsWith(".")) continue;
+		if (entry.isSymbolicLink()) continue;
 		const isDirectory = entry.isDirectory();
-		if (isDirectory && EXCLUDED_DIRECTORIES.has(entry.name.toLowerCase())) continue;
+		const lowerName = entry.name.toLowerCase();
+		if (
+			isDirectory &&
+			(EXCLUDED_DIRECTORIES.has(lowerName) || (isPackageRoot && PACKAGE_ROOT_EXCLUDED_DIRECTORIES.has(lowerName)))
+		)
+			continue;
 		if (state.entries >= MAX_ENTRIES) {
-			scanLimitReached(state);
+			stopAtScanLimit(state);
 			break;
 		}
 		state.entries++;
 		const relativePath = directory ? `${directory}/${entry.name}` : entry.name;
-		if (!isWorkspaceSourcePath(isDirectory ? `${relativePath}/_` : relativePath)) continue;
+		if (!(isDirectory ? isWorkspaceSourceDirectory(relativePath) : isWorkspaceSourcePath(relativePath))) continue;
 		if (isIgnored(relativePath, isDirectory, scopes)) continue;
 		if (isDirectory) {
 			subdirectories.push(relativePath);
@@ -346,47 +491,79 @@ async function scanDirectory(directory: string, inherited: IgnoreScope[], state:
 		}
 		const language = SOURCE_LANGUAGES[extname(entry.name)];
 		if (!language || isExcludedSource(entry.name)) continue;
-		sourceCandidates.push({ path: relativePath, language });
+		if (state.candidates.length >= MAX_FILES) {
+			stopAtScanLimit(state);
+			break;
+		}
+		// Reserve the file's slot now; reading happens later, so read timing cannot change the selection.
+		state.candidates.push({ path: relativePath, language });
 	}
 
-	const work: Promise<void>[] = [];
-	if (manifestFiles.length > 0) {
-		// Process manifests in deterministic sorted order within a directory so name precedence is stable.
-		work.push(
-			(async () => {
-				for (const path of manifestFiles) {
-					state.options.signal?.throwIfAborted();
-					if (scanLimitReached(state)) return;
-					await state.io.run(() => readManifest(path, directory, state));
-				}
-			})(),
+	// Manifests are read in sorted order within a directory so name precedence is stable.
+	for (const path of manifestFiles) {
+		state.options.signal?.throwIfAborted();
+		await state.io.run(() => readManifest(path, directory, state));
+		if (state.stopped) return;
+	}
+
+	const listings: Promise<DirectoryListing>[] = [];
+	for (let index = 0; index < subdirectories.length && !state.stopped; index++) {
+		for (let ahead = index; ahead < Math.min(subdirectories.length, index + IO_CONCURRENCY); ahead++) {
+			listings[ahead] ??= startListing(subdirectories[ahead], state);
+		}
+		await walkDirectory(subdirectories[index], scopes, listings[index], state);
+	}
+}
+
+/** Read reserved source files concurrently and commit them strictly in traversal order. */
+async function readSources(state: ScanState): Promise<void> {
+	const { candidates } = state;
+	const reads: Promise<SourceRead>[] = [];
+	for (let index = 0; index < candidates.length; index++) {
+		for (let ahead = index; ahead < Math.min(candidates.length, index + IO_CONCURRENCY * 2); ahead++) {
+			reads[ahead] ??= state.io
+				.run(() => readSource(candidates[ahead], state))
+				.catch((): SourceRead => ({ status: "skipped", reason: "unreadable" }));
+		}
+		const result = await reads[index];
+		state.options.signal?.throwIfAborted();
+		if (result.status === "skipped") {
+			if (result.reason) state.skipped.set(result.reason, (state.skipped.get(result.reason) ?? 0) + 1);
+			continue;
+		}
+		if (!addScannedBytes(state, result.bytes)) return;
+		state.files.push(result.file);
+	}
+}
+
+async function readSource(candidate: SourceCandidate, state: ScanState): Promise<SourceRead> {
+	state.options.signal?.throwIfAborted();
+	try {
+		const read = await readBounded(candidate.path, "source", state);
+		if (!read) return { status: "skipped" };
+		return {
+			status: "read",
+			bytes: read.bytes,
+			file: analyzeSourceFile(candidate.path, candidate.language, read.content, state.options.mode),
+		};
+	} catch (error) {
+		return { status: "skipped", reason: error instanceof SkippedFileError ? error.reason : "unreadable" };
+	}
+}
+
+function reportSkippedFiles(state: ScanState): void {
+	const count = (reason: SkipReason): string => {
+		const total = state.skipped.get(reason) ?? 0;
+		return `${total.toLocaleString("en-US")} source file${total === 1 ? "" : "s"}`;
+	};
+	if (state.skipped.has("oversized"))
+		state.warnings.add(`Skipped ${count("oversized")} larger than 256 KiB (the per-file read limit).`);
+	if (state.skipped.has("encoding"))
+		state.warnings.add(`Skipped ${count("encoding")} with binary or non-UTF-8 content.`);
+	if (state.skipped.has("unreadable"))
+		state.warnings.add(
+			`Could not safely read ${count("unreadable")}: not a regular file, changed while being read, or not readable at its project path.`,
 		);
-	}
-	for (const candidate of sourceCandidates) {
-		work.push(
-			state.io.run(async () => {
-				state.options.signal?.throwIfAborted();
-				if (scanLimitReached(state)) return;
-				try {
-					const content = await readBounded(candidate.path, "source", state);
-					if (content === undefined) return;
-					if (state.files.length >= MAX_FILES) {
-						scanLimitReached(state);
-						return;
-					}
-					state.files.push(analyzeSourceFile(candidate.path, candidate.language, content, state.options.mode));
-				} catch {
-					state.warnings.add(
-						"Oversized, non-UTF-8, unreadable or unsafe source files were skipped (256 KiB per file maximum).",
-					);
-				}
-			}),
-		);
-	}
-	for (const subdir of subdirectories) {
-		work.push(scanDirectory(subdir, scopes, state));
-	}
-	await Promise.all(work);
 }
 
 function hasIgnoreRules(content: string): boolean {
@@ -396,10 +573,9 @@ function hasIgnoreRules(content: string): boolean {
 	return false;
 }
 
-async function listDirectory(
-	absolute: string,
-	state: ScanState,
-): Promise<{ entries: Dirent[]; ignoreNames: string[] } | undefined> {
+async function listDirectory(directory: string, state: ScanState): Promise<DirectoryListing> {
+	state.options.signal?.throwIfAborted();
+	const absolute = join(state.root, directory);
 	try {
 		const before = await lstat(absolute, { bigint: true });
 		if (!before.isDirectory()) throw new Error();
@@ -411,26 +587,31 @@ async function listDirectory(
 		const presentIgnore = new Set<string>();
 		let rawCount = 0;
 		for await (const entry of await opendir(absolute)) {
-			if (rawCount >= MAX_ENTRIES_PER_DIRECTORY) {
-				state.warnings.add("Skipped a directory because its listing exceeded the scan limit.");
-				return undefined;
-			}
-			rawCount++;
-			if (IGNORE_FILE_SET.has(entry.name)) {
-				presentIgnore.add(entry.name);
-				continue;
-			}
-			entries.push(entry);
+			// Enumeration order is filesystem-specific, so collect every name and sort before truncating.
+			if (++rawCount > MAX_LISTED_ENTRIES_PER_DIRECTORY) return { status: "too-large" };
+			if (IGNORE_FILE_SET.has(entry.name)) presentIgnore.add(entry.name);
+			else if (!entry.name.startsWith(".")) entries.push(entry);
 		}
-		// Discard partial listings instead of analyzing an arbitrary enumeration prefix.
+		// Discard listings of a directory replaced while it was being read.
 		const after = await lstat(absolute, { bigint: true });
 		if (!after.isDirectory() || after.dev !== before.dev || after.ino !== before.ino) throw new Error();
 		entries.sort((left, right) => compareText(left.name, right.name));
-		const ignoreNames = IGNORE_FILES.filter((name) => presentIgnore.has(name));
-		return { entries, ignoreNames };
+		const truncated = entries.length > MAX_ENTRIES_PER_DIRECTORY;
+		if (truncated) entries.length = MAX_ENTRIES_PER_DIRECTORY;
+		let ignoreError = false;
+		const ignoreFiles: (BoundedRead | undefined)[] = [];
+		for (const name of IGNORE_FILES) {
+			if (!presentIgnore.has(name)) continue;
+			try {
+				ignoreFiles.push(await readBounded(directory ? `${directory}/${name}` : name, "ignore", state));
+			} catch {
+				ignoreError = true;
+			}
+		}
+		return { status: "listed", entries, truncated, ignoreFiles, ignoreError };
 	} catch {
-		state.warnings.add("Skipped a directory that could not be read at its project path.");
-		return undefined;
+		state.options.signal?.throwIfAborted();
+		return { status: "unreadable" };
 	}
 }
 
@@ -448,33 +629,31 @@ function isIgnored(path: string, directory: boolean, scopes: IgnoreScope[]): boo
 function isExcludedSource(name: string): boolean {
 	return (
 		/(?:\.d\.[cm]?ts|\.(?:test|spec|generated|gen|min|bundle)\.[^.]+)$/i.test(name) ||
-		/^(?:test_|conftest\.|secrets?(?:[._-]|$)|credentials?(?:[._-]|$))/i.test(name) ||
+		/^(?:test_|conftest\.)/i.test(name) ||
 		/^(?:vitest|vite|webpack|rollup|jest|playwright|eslint|babel|tailwind|postcss)\.config\./i.test(name)
 	);
 }
 
+/**
+ * Read one regular file beneath the verified project root. Hard links are read: unlike symlinks, the path
+ * itself stays inside the root, and the opened inode is checked against the path's lstat before and after.
+ */
 async function readBounded(
 	path: string,
 	kind: keyof typeof FILE_BYTE_LIMIT,
 	state: ScanState,
-): Promise<string | undefined> {
+): Promise<BoundedRead | undefined> {
 	const name = posix.basename(path);
 	if (!isWorkspaceSourcePath(path) || (kind === "ignore" && !IGNORE_FILE_SET.has(name))) {
-		throw new Error();
-	}
-	const remainingBytes = MAX_BYTES - state.bytes;
-	if (remainingBytes <= 0) {
-		scanLimitReached(state);
-		return undefined;
+		throw new SkippedFileError("unreadable");
 	}
 	const absolute = join(state.root, path);
 	const parentDir = dirname(absolute);
 	if (!state.verifiedDirs.has(parentDir)) {
-		if ((await realpath(parentDir)) !== parentDir) throw new Error();
+		if ((await realpath(parentDir)) !== parentDir) throw new SkippedFileError("unreadable");
 		state.verifiedDirs.add(parentDir);
 	}
 	const fileLimit = FILE_BYTE_LIMIT[kind];
-	const maximum = Math.min(fileLimit, remainingBytes);
 	let expected: BigIntStats;
 	try {
 		expected = await lstat(absolute, { bigint: true });
@@ -482,11 +661,8 @@ async function readBounded(
 		if (error instanceof Error && "code" in error && error.code === "ENOENT") return undefined;
 		throw error;
 	}
-	if (!expected.isFile() || expected.nlink !== 1n || expected.size > BigInt(fileLimit)) throw new Error();
-	if (expected.size > BigInt(remainingBytes)) {
-		scanLimitReached(state);
-		return undefined;
-	}
+	if (!expected.isFile()) throw new SkippedFileError("unreadable");
+	if (expected.size > BigInt(fileLimit)) throw new SkippedFileError("oversized");
 
 	// Recheck the opened file identity before reading. Parent directory realpath is verified and cached above.
 	const handle = await open(absolute, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
@@ -494,16 +670,15 @@ async function readBounded(
 		const opened = await handle.stat({ bigint: true });
 		if (
 			!opened.isFile() ||
-			opened.nlink !== 1n ||
 			opened.dev !== expected.dev ||
 			opened.ino !== expected.ino ||
 			opened.size !== expected.size ||
 			opened.mtimeNs !== expected.mtimeNs ||
 			opened.ctimeNs !== expected.ctimeNs
 		)
-			throw new Error();
+			throw new SkippedFileError("unreadable");
 
-		const buffer = Buffer.alloc(Math.min(Number(opened.size) + 1, maximum));
+		const buffer = Buffer.alloc(Math.min(Number(opened.size) + 1, fileLimit + 1));
 		let total = 0;
 		while (total < buffer.length) {
 			const { bytesRead } = await handle.read(buffer, total, buffer.length - total, total);
@@ -513,21 +688,18 @@ async function readBounded(
 		const after = await handle.stat({ bigint: true });
 		if (
 			total !== Number(opened.size) ||
-			after.nlink !== 1n ||
 			after.size !== opened.size ||
 			after.mtimeNs !== opened.mtimeNs ||
 			after.ctimeNs !== opened.ctimeNs
 		)
-			throw new Error();
+			throw new SkippedFileError("unreadable");
 		const bytes = buffer.subarray(0, total);
-		if (bytes.includes(0)) throw new Error();
-		const decoded = utf8Decoder.decode(bytes);
-		if (state.bytes + total > MAX_BYTES) {
-			scanLimitReached(state);
-			return undefined;
+		if (bytes.includes(0)) throw new SkippedFileError("encoding");
+		try {
+			return { content: utf8Decoder.decode(bytes), bytes: total };
+		} catch {
+			throw new SkippedFileError("encoding");
 		}
-		state.bytes += total;
-		return decoded;
 	} finally {
 		await handle.close();
 	}
@@ -535,7 +707,9 @@ async function readBounded(
 
 async function readManifest(path: string, directory: string, state: ScanState): Promise<void> {
 	try {
-		const content = await readBounded(path, "manifest", state);
+		const read = await readBounded(path, "manifest", state);
+		if (!read || !addScannedBytes(state, read.bytes)) return;
+		const { content } = read;
 		if (!content) return;
 		let name: string | undefined;
 		const binPaths: string[] = [];
@@ -635,9 +809,10 @@ function analyzeSourceFile(
 	mode: QuickAnalysisOptions["mode"],
 ): SourceFile {
 	const lines = content ? content.replace(/\r\n/g, "\n").replace(/\n$/, "").split("\n") : [];
-	const masked = maskNonCode(content, language);
+	const jsx = JSX_EXTENSIONS.has(extname(path));
+	const masked = maskNonCode(content, language, jsx);
 	const imports = extractImports(language, content, masked, lines, mode);
-	const ioHits = collectIoHits(path, language, content, masked, lines, imports, mode);
+	const ioHits = collectIoHits(path, language, content, masked, lines, imports, mode, jsx);
 	const isEntry =
 		/(?:^|\/)(?:cli|main|server)\.[cm]?[jt]s$/.test(path) ||
 		(language === "Rust" && /\bfn\s+main\s*\(/.test(masked)) ||
@@ -727,10 +902,10 @@ function componentLabel(group: string): string {
 	return name.charAt(0).toUpperCase() + name.slice(1);
 }
 
-function maskNonCode(content: string, language: string): string {
+function maskNonCode(content: string, language: string, jsx: boolean): string {
 	// Preserve byte-independent JS string offsets and line numbers while ignoring comments and string payloads.
 	// Templates are intentionally masked in full; evaluating their expressions is outside this scanner's scope.
-	if (language === "JavaScript" || language === "TypeScript") return maskJsTs(content, "all");
+	if (language === "JavaScript" || language === "TypeScript") return maskJsTs(content, "all", jsx);
 	const pattern =
 		language === "Python"
 			? /"""[\s\S]*?(?:"""|$)|'''[\s\S]*?(?:'''|$)|"(?:\\[\s\S]|[^"\\])*"|'(?:\\[\s\S]|[^'\\])*'|#[^\n]*/g
@@ -738,8 +913,8 @@ function maskNonCode(content: string, language: string): string {
 	return content.replace(pattern, (match) => match.replace(/[^\r\n]/g, " "));
 }
 
-function maskComments(content: string, language: string): string {
-	if (language === "JavaScript" || language === "TypeScript") return maskJsTs(content, "comments");
+function maskComments(content: string, language: string, jsx: boolean): string {
+	if (language === "JavaScript" || language === "TypeScript") return maskJsTs(content, "comments", jsx);
 	if (language === "Python") {
 		const pattern =
 			/"""[\s\S]*?(?:"""|$)|'''[\s\S]*?(?:'''|$)|"(?:\\[\s\S]|[^"\\])*"|'(?:\\[\s\S]|[^'\\])*'|#[^\n]*/g;
@@ -751,20 +926,79 @@ function maskComments(content: string, language: string): string {
 	);
 }
 
-function maskJsTs(content: string, mode: "all" | "comments"): string {
+/** JSX context enclosing the scanner position; an empty stack is ordinary module code. */
+type JsxFrame = { kind: "tag"; closing: boolean } | { kind: "text" } | { kind: "expression"; braces: number };
+
+function isTypeParameterList(content: string, start: number): boolean {
+	const head = content.slice(start, start + 240);
+	return (
+		/^<\s*[A-Za-z_$][\w$]*\s*(?:,|=|extends\b)/.test(head) ||
+		/^<[A-Za-z_$][\w$]*>\s*\([^()]*\)\s*(?::[^;{}()=]*)?=>/.test(head)
+	);
+}
+
+function maskJsTs(content: string, mode: "all" | "comments", jsx: boolean): string {
 	const out: string[] = [];
 	const len = content.length;
 	let i = 0;
 	let lastFlush = 0;
 	let regexAllowed = true;
+	const stack: JsxFrame[] = [];
 	const maskRange = (start: number, end: number): void => {
 		if (start > lastFlush) out.push(content.slice(lastFlush, start));
 		out.push(content.slice(start, end).replace(/[^\r\n]/g, " "));
 		lastFlush = end;
 	};
+	const finishElement = (): void => {
+		// A completed element is a value in code, or one more child inside its parent element's text.
+		if (stack.at(-1)?.kind !== "text") regexAllowed = false;
+	};
 	while (i < len) {
 		const ch = content[i];
 		const next = content[i + 1];
+		const frame = stack.at(-1);
+		if (frame?.kind === "text") {
+			// JSX text is prose, not code: quotes and backticks in it do not start strings.
+			const start = i;
+			while (i < len && content[i] !== "<" && content[i] !== "{") i++;
+			if (mode === "all" && i > start) maskRange(start, i);
+			if (i >= len) break;
+			if (content[i] === "{") {
+				stack.push({ kind: "expression", braces: 0 });
+				regexAllowed = true;
+				i++;
+			} else {
+				stack.push({ kind: "tag", closing: content[i + 1] === "/" });
+				i += content[i + 1] === "/" ? 2 : 1;
+			}
+			continue;
+		}
+		if (frame?.kind === "tag") {
+			if (ch === '"' || ch === "'") {
+				const start = i;
+				i++;
+				while (i < len && content[i] !== ch) i++;
+				if (i < len) i++;
+				if (mode === "all") maskRange(start, i);
+			} else if (ch === "{") {
+				stack.push({ kind: "expression", braces: 0 });
+				regexAllowed = true;
+				i++;
+			} else if (ch === "/" && next === ">") {
+				stack.pop();
+				i += 2;
+				finishElement();
+			} else if (ch === ">") {
+				stack.pop();
+				i++;
+				if (!frame.closing) stack.push({ kind: "text" });
+				else {
+					if (stack.at(-1)?.kind === "text") stack.pop();
+					finishElement();
+				}
+			} else i++;
+			continue;
+		}
 		if (ch === "/" && next === "/") {
 			const start = i;
 			i += 2;
@@ -830,6 +1064,23 @@ function maskJsTs(content: string, mode: "all" | "comments"): string {
 				regexAllowed = false;
 				continue;
 			}
+		}
+		// `<` where an expression may start opens a JSX element (or fragment) unless it is a generic arrow function.
+		if (jsx && ch === "<" && regexAllowed && /[A-Za-z>]/.test(next ?? "") && !isTypeParameterList(content, i)) {
+			stack.push({ kind: "tag", closing: false });
+			i++;
+			continue;
+		}
+		if (frame?.kind === "expression" && (ch === "{" || ch === "}")) {
+			i++;
+			regexAllowed = true;
+			if (ch === "{") frame.braces++;
+			else if (frame.braces > 0) frame.braces--;
+			else {
+				// The `{expression}` ends; scanning resumes in its enclosing tag or text.
+				stack.pop();
+			}
+			continue;
 		}
 		if (ch === " " || ch === "\t" || ch === "\n" || ch === "\r" || ch === "\f" || ch === "\v") {
 			i++;
@@ -1006,6 +1257,14 @@ const RESOURCES: Readonly<Record<string, Omit<FlowNode, "id" | "files">>> = {
 	},
 };
 
+/** The package or top-level module an import specifier names, e.g. `@koa/router`, `node:http`, `flask`. */
+function moduleName(specifier: string, language: string): string {
+	if (language === "Python") return specifier.startsWith(".") ? specifier : (specifier.split(".")[0] ?? "");
+	if (language === "Rust") return specifier.split("::")[0] ?? "";
+	const parts = specifier.split("/");
+	return specifier.startsWith("@") ? parts.slice(0, 2).join("/") : (parts[0] ?? "");
+}
+
 function collectIoHits(
 	path: string,
 	language: string,
@@ -1014,17 +1273,20 @@ function collectIoHits(
 	lines: string[],
 	importReferences: ImportReference[],
 	mode: QuickAnalysisOptions["mode"],
+	jsx: boolean,
 ): IoHit[] {
-	const imports = importReferences.map((reference) => reference.specifier).join(" ");
+	const specifiers = importReferences.map((reference) => reference.specifier);
+	const imports = specifiers.join(" ");
 	const js = language === "JavaScript" || language === "TypeScript";
 	const python = language === "Python";
 	const rust = language === "Rust";
-	const fsImported = /(?:node:)?fs(?:\/promises)?\b|pathlib|std::fs|tokio::fs/.test(imports);
+	// Module checks compare whole specifiers, so `./refs` or `./http-utils` are not mistaken for fs or http.
+	const fsImported = js && specifiers.some((specifier) => FS_MODULES.has(specifier));
 	const processImported = /child_process|cross-spawn|execa|subprocess|std::process/.test(imports);
 	const sdkImported = /anthropic|openai|google-genai|generative-ai|aws-sdk|groq|mistral|cohere/.test(imports);
-	const serverImported = /(?:node:)?https?\b|http2|express|fastify|flask|fastapi|aiohttp|axum|hyper/.test(imports);
+	const serverImported = specifiers.some((specifier) => SERVER_MODULES.has(moduleName(specifier, language)));
 	const sqliteImported = /sqlite|rusqlite/.test(imports);
-	const commentFreeLines = sqliteImported ? maskComments(content, language).split(/\r?\n/) : undefined;
+	const commentFreeLines = sqliteImported ? maskComments(content, language, jsx).split(/\r?\n/) : undefined;
 	const maskedLines = masked.split(/\r?\n/);
 	const hits = new Map<string, IoHit>();
 	for (let index = 0; index < maskedLines.length; index++) {
@@ -1145,12 +1407,19 @@ function collectIoHits(
 		)
 			connect("host:processes", "execute", false, "Starts process");
 		if (
-			(serverImported && /\b(?:createServer\s*\(|\w+\.(?:listen|route|get|post|put|delete)\s*\()/.test(code)) ||
+			(serverImported &&
+				(/\b(?:createServer|createSecureServer)\s*\(|\w\s*\.\s*listen\s*\(/.test(code) ||
+					ROUTE_RECEIVER_CALL.test(code) ||
+					(ROUTE_METHOD_CALL.test(code) && ROUTE_PATH_ARGUMENT.test(original)))) ||
 			(rust && /\b(?:TcpListener::bind|Server::bind)\s*\(/.test(code))
 		)
 			connect("network:clients", "input", true, "Accepts requests", "inferred");
-		if (sqliteImported && /\.(?:prepare|execute|executemany|query|run|exec)\s*\(/.test(code)) {
-			const sqlSource = commentFreeLines?.[index] ?? code;
+		const sqlSource = commentFreeLines?.[index] ?? code;
+		if (
+			sqliteImported &&
+			(/\.\s*(?:prepare|execute|executemany|query|run)\s*\(/.test(code) ||
+				(/\.\s*exec\s*\(/.test(code) && (DATABASE_EXEC_CALL.test(code) || SQL_STATEMENT.test(sqlSource))))
+		) {
 			if (/\b(?:INSERT|UPDATE|DELETE|CREATE|DROP|ALTER|REPLACE)\b/i.test(sqlSource))
 				connect("host:database", "write", false, "Writes records", "inferred");
 			else connect("host:database", "read", true, "Queries records", "inferred");
@@ -1235,20 +1504,4 @@ function addEdgeBatch(
 
 function compareText(a: string, b: string): number {
 	return a < b ? -1 : a > b ? 1 : 0;
-}
-
-async function readGitMetadata(root: string): Promise<{ gitBranch: string; gitCommit?: string }> {
-	const [branch, commit] = await Promise.allSettled([
-		executeFile("git", ["-C", root, "symbolic-ref", "--short", "HEAD"], { timeout: 3000, maxBuffer: 65536 }),
-		executeFile("git", ["-C", root, "rev-parse", "HEAD"], { timeout: 3000, maxBuffer: 65536 }),
-	]);
-	return {
-		gitBranch:
-			branch.status === "fulfilled"
-				? branch.value.stdout.trim().slice(0, 160)
-				: commit.status === "fulfilled"
-					? "Detached HEAD"
-					: "No Git repository",
-		gitCommit: commit.status === "fulfilled" ? commit.value.stdout.trim() : undefined,
-	};
 }

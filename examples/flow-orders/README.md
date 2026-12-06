@@ -37,7 +37,7 @@ In another terminal, from this directory:
 
 After [installing CodeBoarding](../../packages/coding-agent/docs/project-flow.md), enter `/flow static` to analyze the example with its real source-analysis engine. Enter `/flow` for CodeBoarding's full architecture analysis, which requires its own configured model provider.
 
-To open full architecture analysis at startup, with this fork installed:
+To open full architecture analysis at startup from a source checkout:
 
 ```bash
 pi --flow

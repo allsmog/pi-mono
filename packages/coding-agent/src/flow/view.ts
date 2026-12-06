@@ -1,7 +1,38 @@
 export interface FlowPageOptions {
 	hosted?: boolean;
 	examples?: Array<{ id: string; label: string; url: string }>;
+	/** Link shown on hosted pages for running Pi locally; omitted when unset. */
+	sourceUrl?: string;
 }
+
+/**
+ * Browser-side export functions, embedded verbatim in the page script.
+ * Kept as source text so tests can evaluate exactly what the browser runs.
+ */
+export const FLOW_EXPORT_SCRIPT = String.raw`
+ function flowGraphJson(graph) { return JSON.stringify(graph, null, 2) + '\n'; }
+ // Mermaid decodes #name; and #123; entity codes inside quoted labels; HTML entities are not part of its syntax.
+ function flowMermaidText(text) {
+  return String(text).replace(/[\r\n]+/g, ' ').replace(/[#&"<>|\x60]/g, (character) => '#' + character.charCodeAt(0) + ';');
+ }
+ function flowMermaid(graph, edges) {
+  const ids = new Map(graph.nodes.map((node, index) => [node.id, 'n' + index]));
+  const lines = ['flowchart LR', '  %% Static source relationships; not a runtime trace.'];
+  for (const boundary of ['project', 'host', 'network']) {
+   const nodes = graph.nodes.filter((node) => node.boundary === boundary);
+   if (!nodes.length) continue;
+   lines.push('  subgraph ' + boundary + '["' + boundary.charAt(0).toUpperCase() + boundary.slice(1) + '"]');
+   for (const node of nodes) lines.push('    ' + ids.get(node.id) + '["' + flowMermaidText(node.label) + '"]');
+   lines.push('  end');
+  }
+  for (const edge of edges) {
+   if (!ids.has(edge.source) || !ids.has(edge.target)) continue;
+   const label = flowMermaidText(edge.label + (edge.confidence === 'inferred' ? ' (inferred)' : ''));
+   lines.push('  ' + ids.get(edge.source) + (edge.kind === 'dependency' ? ' -.->|"' : ' -->|"') + label + '"| ' + ids.get(edge.target));
+  }
+  return lines.join('\n') + '\n';
+ }
+`;
 
 /** Render the project graph screen without external assets or script dependencies. */
 export function renderFlowPage(nonce: string, options: FlowPageOptions = {}): string {
@@ -464,12 +495,15 @@ export function renderFlowPage(nonce: string, options: FlowPageOptions = {}): st
   kind.dataset.kind = 'entry';
   parent.append(kind, element('h2', '', graph.project.name), element('p', 'inspect-description', 'An evidence-backed view of how this project reads, transforms, and moves data.'));
   if (pageOptions.hosted) {
-   const local = element('div', 'run-locally', 'Map your own codebase with the Pi fork. Launch it from your project directory:');
+   const local = element('div', 'run-locally', 'Map your own codebase with Pi. Launch it from your project directory:');
    local.append(element('code', 'mono', 'pi flow'));
-   const docs = element('a', '', 'View source and setup');
-   docs.href = 'https://github.com/allsmog/pi-mono/tree/flow/project-data-flow';
-   docs.target = '_blank'; docs.rel = 'noopener noreferrer';
-   local.append(docs); parent.append(local);
+   if (typeof pageOptions.sourceUrl === 'string' && /^https:\/\//.test(pageOptions.sourceUrl)) {
+    const docs = element('a', '', 'View source and setup');
+    docs.href = pageOptions.sourceUrl;
+    docs.target = '_blank'; docs.rel = 'noopener noreferrer';
+    local.append(docs);
+   }
+   parent.append(local);
   }
   const project = section(parent, pageOptions.hosted ? 'Example source tree' : 'Current project');
   project.append(element('p', 'path-text', graph.project.root));
@@ -632,20 +666,7 @@ export function renderFlowPage(nonce: string, options: FlowPageOptions = {}): st
   $('export-menu').open = false;
   announce('Exported ' + extension.toUpperCase() + ' graph');
  }
- function mermaid() {
-  const ids = new Map(graph.nodes.map((node, index) => [node.id, 'n' + index]));
-  const escape = (text) => text.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/[\r\n]/g, ' ').replace(/[<>]/g, '').replace(/\|/g, '&#124;');
-  const lines = ['flowchart LR', '  %% Static source relationships; not a runtime trace.'];
-  for (const boundary of ['project', 'host', 'network']) {
-   const nodes = graph.nodes.filter((node) => node.boundary === boundary);
-   if (!nodes.length) continue;
-   lines.push('  subgraph ' + boundary + '["' + titleCase(boundary) + '"]');
-   for (const node of nodes) lines.push('    ' + ids.get(node.id) + '["' + escape(node.label) + '"]');
-   lines.push('  end');
-  }
-  for (const edge of activeEdges()) lines.push('  ' + ids.get(edge.source) + (edge.kind === 'dependency' ? ' -.->|' : ' -->|') + escape(edge.label + (edge.confidence === 'inferred' ? ' (inferred)' : '')) + '| ' + ids.get(edge.target));
-  return lines.join('\n') + '\n';
- }
+ ${FLOW_EXPORT_SCRIPT}
 
  $('rescan').addEventListener('click', () => load(true));
  $('retry').addEventListener('click', () => load(false));
@@ -660,8 +681,8 @@ export function renderFlowPage(nonce: string, options: FlowPageOptions = {}): st
  $('fit').addEventListener('click', fitGraph);
  $('zoom-in').addEventListener('click', () => zoom(.8));
  $('zoom-out').addEventListener('click', () => zoom(1.25));
- $('export-json').addEventListener('click', () => { if (graph) download(JSON.stringify(graph, null, 2) + '\n', 'json', 'application/json'); });
- $('export-mermaid').addEventListener('click', () => { if (graph) download(mermaid(), 'mmd', 'text/plain'); });
+ $('export-json').addEventListener('click', () => { if (graph) download(flowGraphJson(graph), 'json', 'application/json'); });
+ $('export-mermaid').addEventListener('click', () => { if (graph) download(flowMermaid(graph, activeEdges()), 'mmd', 'text/plain'); });
  $('example-select').addEventListener('change', () => { selectedNode = null; selectedEdge = null; $('search').value = ''; $('scope').value = 'overview'; $('workspace').classList.remove('has-selection'); showState('Loading example codebase', 'Reading its saved source-analysis snapshot.', false); load(false); });
  document.addEventListener('keydown', (event) => {
   if (event.key === 'Escape') { clearSelection(); $('export-menu').open = false; }

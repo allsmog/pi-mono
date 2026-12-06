@@ -23,6 +23,8 @@ export async function startFlowServer(root: string, options: { port?: number } =
 	const directory = await realpath(root);
 	if (!(await stat(directory)).isDirectory()) throw new Error("Flow requires a project directory.");
 	let graph = await analyzeProject(directory);
+	// Closing aborts an in-flight rescan instead of waiting for a large project scan to finish.
+	const scans = new AbortController();
 	const basePath = `/${randomBytes(24).toString("hex")}/`;
 	let origin = "";
 	let authority = "";
@@ -31,7 +33,7 @@ export async function startFlowServer(root: string, options: { port?: number } =
 
 	const rescan = (): Promise<FlowGraph> => {
 		if (closing) return Promise.reject(new Error("The project flow server is closed."));
-		pending ??= analyzeProject(directory)
+		pending ??= analyzeProject(directory, { signal: scans.signal })
 			.then((next) => {
 				graph = next;
 				return graph;
@@ -129,11 +131,12 @@ export async function startFlowServer(root: string, options: { port?: number } =
 		close() {
 			if (!closing) {
 				const activeScan = pending;
+				scans.abort(new Error("The project flow server is closed."));
 				closing = new Promise<void>((resolve, reject) => {
 					server.close((error) => (error ? reject(error) : resolve()));
 					server.closeAllConnections();
 				}).then(async () => {
-					// The scanner cannot be cancelled; closing drains its current bounded read before returning.
+					// The aborted scan settles at its next cancellation check; no reads continue after close.
 					await activeScan?.catch(() => undefined);
 				});
 			}

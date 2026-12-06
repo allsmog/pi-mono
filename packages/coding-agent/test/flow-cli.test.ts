@@ -1,4 +1,8 @@
+import { execFileSync } from "node:child_process";
+import { dirname, join } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import { isFlowCommand } from "../src/flow/cli.lazy.ts";
 import { parseFlowArgs, runFlowCli } from "../src/flow/cli.ts";
 import { openFlowBrowser, startFlowServer } from "../src/flow/server.ts";
 import type { FlowGraph } from "../src/flow/types.ts";
@@ -82,4 +86,28 @@ describe("project flow CLI", () => {
 		expect(close).toHaveBeenCalledOnce();
 		expect(process.listeners("SIGTERM")).not.toContain(stop);
 	});
+
+	test.each([
+		[["flow"], true],
+		[["flow", "--no-open"], true],
+		[["--verbose", "flow"], false],
+		[["--", "flow"], false],
+		[["-p", "flow"], false],
+		[["flow is slow, why?"], false],
+		[[], false],
+	])("treats %j as the flow subcommand: %s", (args, expected) => {
+		expect(isFlowCommand(args)).toBe(expected);
+	});
+
+	test("pi flow --help loads the command lazily from the CLI entry point", () => {
+		const packageRoot = join(dirname(fileURLToPath(import.meta.url)), "..");
+		const resolver = pathToFileURL(join(packageRoot, "src", "experimental", "source-resolver.ts")).href;
+		const output = execFileSync(
+			process.execPath,
+			["--import", resolver, join(packageRoot, "src", "cli.ts"), "flow", "--help"],
+			{ encoding: "utf8", env: { ...process.env, PI_OFFLINE: "1" }, timeout: 30_000 },
+		);
+		expect(output).toContain("Usage: pi flow");
+		expect(output).toContain('"pi -- flow"');
+	}, 30_000);
 });

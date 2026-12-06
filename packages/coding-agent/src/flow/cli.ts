@@ -40,7 +40,8 @@ No model, API key, or project execution is needed.
   --no-open    Print the URL without launching a browser
   --help, -h   Show this help
 
-Inside an interactive Pi session, use /flow or start Pi with --flow.`);
+Inside an interactive Pi session, use /flow or start Pi with --flow.
+"flow" is a command only as the first argument; "pi -- flow" or "pi -p flow" sends it as a prompt.`);
 		return;
 	}
 

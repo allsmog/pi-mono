@@ -1,8 +1,10 @@
-import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { link, mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { analyzeProject } from "../src/flow/analyzer.ts";
+import type { FlowGraph } from "../src/flow/types.ts";
 
 describe("project flow analyzer", () => {
 	let project: string;
@@ -143,8 +145,7 @@ describe("project flow analyzer", () => {
 			"src/code.test.ts",
 			"src/types.d.ts",
 			"src/code.generated.ts",
-			"src/secrets.ts",
-			"src/credentials.py",
+			"src/id_rsa.ts",
 			".env.ts",
 			"examples/example.ts",
 			"tmp/scratch.ts",
@@ -211,7 +212,8 @@ describe("project flow analyzer", () => {
 		expect(graph.project.fileCount).toBe(0);
 		expect(graph.nodes).toEqual([]);
 		expect(graph.edges).toEqual([]);
-		expect(graph.warnings.join(" ")).toContain("Oversized");
+		expect(graph.warnings).toContain("Skipped 1 source file larger than 256 KiB (the per-file read limit).");
+		expect(graph.warnings).toContain("Skipped 1 source file with binary or non-UTF-8 content.");
 		expect(graph.warnings.join(" ")).toContain("No supported application source");
 	});
 
@@ -269,8 +271,8 @@ describe("project flow analyzer", () => {
 		await write("packages/env/package.json", JSON.stringify({ name: "@fixture/env" }));
 		await write("packages/env/src/index.ts", 'export const ok = fetch("https://example.invalid/env-pkg");\n');
 		await write(".env.ts", 'fetch("https://should-not-scan.invalid/dotenv");\n');
-		await write("secrets.ts", 'fetch("https://should-not-scan.invalid/secrets");\n');
-		await write("packages/env/src/secrets.ts", 'fetch("https://should-not-scan.invalid/nested-secrets");\n');
+		await write("id_ed25519.ts", 'fetch("https://should-not-scan.invalid/key");\n');
+		await write("packages/env/src/id_rsa.ts", 'fetch("https://should-not-scan.invalid/nested-key");\n');
 
 		const graph = await analyzeProject(project);
 		expect(graph.files.map((file) => file.path)).toEqual([
@@ -296,5 +298,180 @@ describe("project flow analyzer", () => {
 		expect(graph.edges).toContainEqual(
 			expect.objectContaining({ source: envComponent, target: "network:services", kind: "network" }),
 		);
+	});
+
+	function edgesFor(graph: FlowGraph, path: string): FlowGraph["edges"] {
+		const component = graph.files.find((file) => file.path === path)?.componentId;
+		expect(component).toBeDefined();
+		return graph.edges.filter(
+			(edge) => edge.kind !== "dependency" && (edge.source === component || edge.target === component),
+		);
+	}
+
+	function stable(graph: FlowGraph): unknown {
+		return { ...graph, project: { ...graph.project, scannedAt: "", durationMs: 0 } };
+	}
+
+	it("truncates at the file limit deterministically, keeping the first files in sorted traversal order", async () => {
+		// A deep early directory must keep its slots even though a flat later sibling is listed and read faster.
+		const deep = join(project, "src", "a", "l1", "l2", "l3", "l4", "l5", "l6", "l7", "l8");
+		mkdirSync(deep, { recursive: true });
+		for (let file = 0; file < 200; file++)
+			writeFileSync(join(deep, `f${String(file).padStart(3, "0")}.ts`), `export const v = ${file};\n`);
+		for (let directory = 0; directory < 150; directory++) {
+			const path = join(project, "src", "b", `d${String(directory).padStart(3, "0")}`);
+			mkdirSync(path, { recursive: true });
+			for (let file = 0; file < 100; file++)
+				writeFileSync(join(path, `f${String(file).padStart(2, "0")}.ts`), `export const v = ${file};\n`);
+		}
+		const first = await analyzeProject(project);
+		const second = await analyzeProject(project);
+		const count = (prefix: string) => first.files.filter((file) => file.path.startsWith(prefix)).length;
+		expect(first.project.fileCount).toBe(15_000);
+		expect(count("src/a/")).toBe(200);
+		expect(count("src/b/d147/")).toBe(100);
+		expect(count("src/b/d148/") + count("src/b/d149/")).toBe(0);
+		expect(first.warnings.join(" ")).toContain("Scan limit reached");
+		expect(stable(second)).toEqual(stable(first));
+	}, 60_000);
+
+	it("scans the first 8,192 sorted names of an oversized directory instead of skipping it", async () => {
+		const directory = join(project, "src", "many");
+		mkdirSync(directory, { recursive: true });
+		for (let file = 0; file < 8_200; file++)
+			writeFileSync(join(directory, `f${String(file).padStart(4, "0")}.ts`), "export {};\n");
+		const graph = await analyzeProject(project);
+		expect(graph.project.fileCount).toBe(8_192);
+		expect(graph.files.at(-1)?.path).toBe("src/many/f8191.ts");
+		expect(graph.warnings.join(" ")).toContain("only their first 8,192 names in sorted order");
+	}, 60_000);
+
+	it("reads hard-linked source files that stay under the project root", async () => {
+		await write("src/original.ts", 'await fetch("https://example.invalid/linked");\n');
+		await link(join(project, "src/original.ts"), join(project, "src/linked.ts"));
+		const graph = await analyzeProject(project);
+		expect(graph.files.map((file) => file.path)).toEqual(["src/linked.ts", "src/original.ts"]);
+		expect(graph.warnings.join(" ")).not.toContain("Skipped");
+	});
+
+	it("excludes build-output names only beside a manifest, and dependency directories everywhere", async () => {
+		await write("package.json", JSON.stringify({ name: "layout" }));
+		await write("packages/lib/package.json", JSON.stringify({ name: "@layout/lib" }));
+		const kept = [
+			"src/build/index.ts",
+			"src/out/render.ts",
+			"src/logs/writer.ts",
+			"src/temp/units.ts",
+			"packages/lib/src/dist/format.ts",
+		];
+		const excluded = [
+			"build/index.ts",
+			"logs/x.ts",
+			"temp/x.ts",
+			"packages/lib/dist/index.ts",
+			"packages/lib/out/index.ts",
+			"src/node_modules/pkg/index.ts",
+			"src/vendor/lib.ts",
+		];
+		for (const path of [...kept, ...excluded]) await write(path, "export {};\n");
+		const graph = await analyzeProject(project);
+		expect(graph.files.map((file) => file.path)).toEqual([...kept].sort());
+	});
+
+	it("scans source files whose names mention credentials or secrets", async () => {
+		await write("src/credential-provider.ts", 'export const load = () => fetch("https://example.invalid/token");\n');
+		await write("src/secrets/store.ts", "export const store = new Map();\n");
+		const graph = await analyzeProject(project);
+		expect(graph.files.map((file) => file.path)).toEqual(["src/credential-provider.ts", "src/secrets/store.ts"]);
+		expect(edgesFor(graph, "src/credential-provider.ts").map((edge) => edge.kind)).toEqual(["network"]);
+	});
+
+	it("keeps scanning after a backtick or apostrophe in JSX text", async () => {
+		await write(
+			"src/ui/page.tsx",
+			[
+				"export function Page() {",
+				"  return (",
+				'    <main className="page">',
+				"      <p>Press ` to open the console. Don't panic.</p>",
+				'      <p>The docs say fetch("https://text-only.invalid") here.</p>',
+				'      <button onClick={() => fetch("/api/save", { method: "POST" })}>Save</button>',
+				"      {items.length > 0 && <List items={items} />}",
+				"    </main>",
+				"  );",
+				"}",
+				"const identity = <T,>(value: T) => value;",
+				'export const load = () => fetch("https://example.invalid/after-jsx");',
+			].join("\n"),
+		);
+		const graph = await analyzeProject(project);
+		const network = edgesFor(graph, "src/ui/page.tsx").find((edge) => edge.kind === "network");
+		expect(network?.evidence.map((item) => item.line)).toEqual([6, 12]);
+	});
+
+	it("does not treat local modules or unrelated methods as filesystem, server or database I/O", async () => {
+		await write(
+			"src/refs/reader.ts",
+			[
+				'import { readFile } from "./refs";',
+				'import { parse } from "./http-utils";',
+				'import { HttpsProxyAgent } from "https-proxy-agent";',
+				"const cache = new Map<string, string>();",
+				'const value = cache.get("key") ?? readFile("name");',
+				'cache.delete("key");',
+				"export const agent = new HttpsProxyAgent(parse(value));",
+			].join("\n"),
+		);
+		await write(
+			"src/db/store.ts",
+			[
+				'import Database from "better-sqlite3";',
+				'const db = new Database("app.db");',
+				"const pattern = /^(\\w+)=(.*)$/;",
+				"export const parse = (line: string) => pattern.exec(line) ?? /x/.exec(line);",
+				'db.exec("CREATE TABLE IF NOT EXISTS kv (k TEXT, v TEXT)");',
+			].join("\n"),
+		);
+		const graph = await analyzeProject(project);
+		expect(edgesFor(graph, "src/refs/reader.ts")).toEqual([]);
+		const database = edgesFor(graph, "src/db/store.ts");
+		expect(database.map((edge) => `${edge.kind}:${edge.count}`)).toEqual(["write:1"]);
+		expect(database[0]?.evidence[0]?.line).toBe(5);
+	});
+
+	it("keeps real server, filesystem and route declarations", async () => {
+		await write(
+			"src/web/app.ts",
+			[
+				'import express from "express";',
+				'import { readFile } from "node:fs/promises";',
+				"const app = express();",
+				'app.get("/health", async (_req, res) => res.send(await readFile("status.txt", "utf8")));',
+				"app.listen(3000);",
+			].join("\n"),
+		);
+		await write(
+			"src/api/server.ts",
+			[
+				'import Fastify from "fastify";',
+				"const instance = Fastify();",
+				'instance.post("/orders", async () => ({}));',
+			].join("\n"),
+		);
+		await write("src/raw/main.ts", 'import { createServer } from "node:http";\ncreateServer(() => {});\n');
+		await write(
+			"service/app.py",
+			'from flask import Flask\napp = Flask(__name__)\n@app.route("/")\ndef index():\n    return "ok"\n',
+		);
+		const graph = await analyzeProject(project);
+		const incoming = (path: string) =>
+			edgesFor(graph, path)
+				.find((edge) => edge.source === "network:clients")
+				?.evidence.map((item) => item.line);
+		expect(incoming("src/web/app.ts")).toEqual([4, 5]);
+		expect(incoming("src/api/server.ts")).toEqual([3]);
+		expect(incoming("src/raw/main.ts")).toEqual([2]);
+		expect(incoming("service/app.py")).toEqual([3]);
+		expect(edgesFor(graph, "src/web/app.ts").some((edge) => edge.source === "host:filesystem")).toBe(true);
 	});
 });
