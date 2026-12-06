@@ -99,6 +99,10 @@
             {
               "title": "Connect MCP Servers",
               "path": "mcp.md"
+            },
+            {
+              "title": "Explore Project Flow",
+              "path": "project-flow.md"
             }
           ]
         },

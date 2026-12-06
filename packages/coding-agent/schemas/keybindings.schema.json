@@ -366,6 +366,106 @@
     "app.tree.filter.cycleBackward": {
       "$ref": "#/$defs/KeybindingValue",
       "description": "Tree filter: cycle backward"
+    },
+    "app.threatModel.triage": {
+      "$ref": "#/$defs/KeybindingValue",
+      "description": "Threat model: show triage"
+    },
+    "app.threatModel.jump": {
+      "$ref": "#/$defs/KeybindingValue",
+      "description": "Threat model: jump to a record or view"
+    },
+    "app.threatModel.scopes": {
+      "$ref": "#/$defs/KeybindingValue",
+      "description": "Threat model: show scopes"
+    },
+    "app.threatModel.dfd": {
+      "$ref": "#/$defs/KeybindingValue",
+      "description": "Threat model: show data flows"
+    },
+    "app.threatModel.scenarios": {
+      "$ref": "#/$defs/KeybindingValue",
+      "description": "Threat model: show scenarios"
+    },
+    "app.threatModel.mitigations": {
+      "$ref": "#/$defs/KeybindingValue",
+      "description": "Threat model: show mitigations"
+    },
+    "app.threatModel.decisions": {
+      "$ref": "#/$defs/KeybindingValue",
+      "description": "Threat model: show decisions"
+    },
+    "app.threatModel.prevView": {
+      "$ref": "#/$defs/KeybindingValue",
+      "description": "Threat model: previous view"
+    },
+    "app.threatModel.nextView": {
+      "$ref": "#/$defs/KeybindingValue",
+      "description": "Threat model: next view"
+    },
+    "app.threatModel.rowUp": {
+      "$ref": "#/$defs/KeybindingValue",
+      "description": "Threat model: previous record"
+    },
+    "app.threatModel.rowDown": {
+      "$ref": "#/$defs/KeybindingValue",
+      "description": "Threat model: next record"
+    },
+    "app.threatModel.back": {
+      "$ref": "#/$defs/KeybindingValue",
+      "description": "Threat model: back to parent or overview"
+    },
+    "app.threatModel.search": {
+      "$ref": "#/$defs/KeybindingValue",
+      "description": "Threat model: search records"
+    },
+    "app.threatModel.facet": {
+      "$ref": "#/$defs/KeybindingValue",
+      "description": "Threat model: cycle record filters"
+    },
+    "app.threatModel.clearFacet": {
+      "$ref": "#/$defs/KeybindingValue",
+      "description": "Threat model: clear record filter"
+    },
+    "app.threatModel.mode": {
+      "$ref": "#/$defs/KeybindingValue",
+      "description": "Threat model: change diagram mode"
+    },
+    "app.threatModel.help": {
+      "$ref": "#/$defs/KeybindingValue",
+      "description": "Threat model: show keyboard help"
+    },
+    "app.threatModel.ask": {
+      "$ref": "#/$defs/KeybindingValue",
+      "description": "Threat model: draft a chat question about the selected item"
+    },
+    "app.threatModel.exportHtml": {
+      "$ref": "#/$defs/KeybindingValue",
+      "description": "Threat model: export HTML to private Pi storage"
+    },
+    "app.threatModel.contest": {
+      "$ref": "#/$defs/KeybindingValue",
+      "description": "Threat model: contest selected item"
+    },
+    "app.threatModel.regenerate": {
+      "$ref": "#/$defs/KeybindingValue",
+      "description": "Threat model: regenerate"
+    },
+    "app.threatModel.panUp": {
+      "$ref": "#/$defs/KeybindingValue",
+      "description": "Threat model: scroll diagram up"
+    },
+    "app.threatModel.panDown": {
+      "$ref": "#/$defs/KeybindingValue",
+      "description": "Threat model: scroll diagram down"
+    },
+    "app.threatModel.panLeft": {
+      "$ref": "#/$defs/KeybindingValue",
+      "description": "Threat model: pan diagram left"
+    },
+    "app.threatModel.panRight": {
+      "$ref": "#/$defs/KeybindingValue",
+      "description": "Threat model: pan diagram right"
     }
   },
   "additionalProperties": {
