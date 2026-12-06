@@ -40,6 +40,9 @@ export const workspaceSourcePaths = {
 	codemodeSource: fileURLToPath(new URL("./packages/codemode/src/source.ts", import.meta.url)),
 	codingAgentIndex: fileURLToPath(new URL("./packages/coding-agent/src/index.ts", import.meta.url)),
 	tuiIndex: fileURLToPath(new URL("./packages/tui/src/index.ts", import.meta.url)),
+	schemaIndex: fileURLToPath(new URL("./packages/schema/src/index.ts", import.meta.url)),
+	schemaFormats: fileURLToPath(new URL("./packages/schema/src/formats/index.ts", import.meta.url)),
+	threatModelIndex: fileURLToPath(new URL("./packages/threat-model/src/index.ts", import.meta.url)),
 } as const;
 
 export default defineConfig({
@@ -91,6 +94,9 @@ export default defineConfig({
 			{ find: /^@earendil-works\/pi-codemode\/declarations$/, replacement: workspaceSourcePaths.codemodeDeclarations },
 			{ find: /^@earendil-works\/pi-codemode\/source$/, replacement: workspaceSourcePaths.codemodeSource },
 			{ find: /^@earendil-works\/pi-tui$/, replacement: workspaceSourcePaths.tuiIndex },
+			{ find: /^@earendil-works\/pi-schema$/, replacement: workspaceSourcePaths.schemaIndex },
+			{ find: /^@earendil-works\/pi-schema\/formats$/, replacement: workspaceSourcePaths.schemaFormats },
+			{ find: /^@earendil-works\/pi-threat-model$/, replacement: workspaceSourcePaths.threatModelIndex },
 		],
 	},
 });

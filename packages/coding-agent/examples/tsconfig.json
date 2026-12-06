@@ -127,6 +127,9 @@
 			"@earendil-works/pi-schema/formats": [
 				"../../../packages/schema/src/formats/index.ts"
 			],
+			"@earendil-works/pi-threat-model": [
+				"../../../packages/threat-model/src/index.ts"
+			],
 			"@earendil-works/pi-mcp": [
 				"../../../packages/mcp/src/index.ts"
 			],
