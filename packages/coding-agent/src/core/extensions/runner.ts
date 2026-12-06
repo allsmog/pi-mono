@@ -329,6 +329,7 @@ export async function emitProjectTrustEvent(
 }
 
 const noOpUIContext: ExtensionUIContext = {
+	openDisplayStream: () => undefined,
 	select: async () => undefined,
 	confirm: async () => false,
 	input: async () => undefined,
@@ -396,6 +397,7 @@ export class ExtensionRunner {
 	private shortcutDiagnostics: ResourceDiagnostic[] = [];
 	private commandDiagnostics: ResourceDiagnostic[] = [];
 	private staleMessage: string | undefined;
+	private readonly displayStreamLifetime = new AbortController();
 	private uiPromptDepth = 0;
 	private activeUIPrompt: { kind: UIPromptKind; title?: string } | undefined;
 
@@ -581,6 +583,12 @@ export class ExtensionRunner {
 	private wrapUIPromptContext(ui: ExtensionUIContext): ExtensionUIContext {
 		return {
 			...ui,
+			openDisplayStream: ({ label, signal }) => {
+				if (this.staleMessage || this.mode !== "tui") return undefined;
+				const lifetime = this.displayStreamLifetime.signal;
+				// Give each block its own signal so disposal can detach its listener independently.
+				return ui.openDisplayStream({ label, signal: AbortSignal.any(signal ? [lifetime, signal] : [lifetime]) });
+			},
 			select: (title, options, opts) => this.withUIPrompt("select", title, () => ui.select(title, options, opts)),
 			confirm: (title, message, opts) => this.withUIPrompt("confirm", title, () => ui.confirm(title, message, opts)),
 			input: (title, placeholder, opts) =>
@@ -736,6 +744,7 @@ export class ExtensionRunner {
 		if (!this.staleMessage) {
 			this.staleMessage = message;
 			this.runtime.invalidate(message);
+			this.displayStreamLifetime.abort();
 		}
 	}
 

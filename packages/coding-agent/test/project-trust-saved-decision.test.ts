@@ -1,5 +1,5 @@
-import { spawn } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { execFile, spawn } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -110,6 +110,51 @@ async function probeProjectTrust(dirs: Dirs): Promise<boolean> {
 	expect(code, stderr).toBe(0);
 	return (JSON.parse(readFileSync(dirs.probeFile, "utf8")) as { trusted: boolean }).trusted;
 }
+
+describe("analysis mode startup", () => {
+	it("does not load project settings, migrate commands or discover extensions after explicit approval", async () => {
+		const dirs = setup();
+		new ProjectTrustStore(dirs.agentDir).set(dirs.projectDir, true);
+		const configDir = join(dirs.projectDir, ".pi");
+		const command = join(configDir, "commands", "note.md");
+		mkdirSync(join(configDir, "commands"), { recursive: true });
+		writeFileSync(command, "A fixture prompt");
+		writeFileSync(join(configDir, "settings.json"), "{malformed fixture");
+		writeFileSync(
+			dirs.extensionFile,
+			`export default (pi) => pi.registerFlag("analysis-fixture", { description: "Fixture", type: "boolean" });`,
+		);
+
+		const { stdout, stderr } = await new Promise<{ stdout: string; stderr: string }>((resolve, reject) => {
+			execFile(
+				process.execPath,
+				[
+					"--import",
+					sourceResolverUrl,
+					cliPath,
+					"--analysis-mode",
+					"--approve",
+					"-e",
+					dirs.extensionFile,
+					"--help",
+				],
+				{
+					cwd: dirs.projectDir,
+					env: { ...process.env, [ENV_AGENT_DIR]: dirs.agentDir, PI_OFFLINE: "1" },
+					timeout: 20_000,
+				},
+				(error, stdout, stderr) => (error ? reject(error) : resolve({ stdout, stderr })),
+			);
+		});
+
+		expect(stdout).toContain("--analysis-mode");
+		expect(stdout).not.toContain("--analysis-fixture");
+		expect(stderr).not.toContain("settings.json");
+		expect(existsSync(command)).toBe(true);
+		expect(existsSync(join(configDir, "prompts"))).toBe(false);
+		expect(new ProjectTrustStore(dirs.agentDir).get(dirs.projectDir)).toBe(true);
+	}, 30_000);
+});
 
 // Regression tests for https://github.com/earendil-works/pi/issues/10947
 describe("saved project trust for projects without trust-requiring resources", () => {

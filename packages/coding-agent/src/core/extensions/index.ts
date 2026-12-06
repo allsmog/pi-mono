@@ -81,6 +81,8 @@ export type {
 	ExtensionCommandContextActions,
 	ExtensionContext,
 	ExtensionContextActions,
+	ExtensionDisplayStream,
+	ExtensionDisplayTool,
 	// Errors
 	ExtensionError,
 	ExtensionEvent,

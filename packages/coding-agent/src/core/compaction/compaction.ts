@@ -28,7 +28,9 @@ import { convertToLlm } from "../messages.ts";
 import {
 	buildSessionProjection,
 	type CompactionEntry,
+	isDisplayOnlySessionMessage,
 	type ProjectedSessionEntry,
+	projectContextEntry,
 	type SessionEntry,
 	type SessionProjection,
 	sessionEntryToContextMessages,
@@ -349,6 +351,7 @@ export function estimateTokens(message: AgentMessage): number {
 }
 
 function isCutPointMessage(message: AgentMessage): boolean {
+	if (isDisplayOnlySessionMessage(message)) return false;
 	switch (message.role) {
 		case "user":
 		case "assistant":
@@ -364,6 +367,7 @@ function isCutPointMessage(message: AgentMessage): boolean {
 }
 
 function isTurnStartMessage(message: AgentMessage): boolean {
+	if (isDisplayOnlySessionMessage(message)) return false;
 	switch (message.role) {
 		case "user":
 		case "bashExecution":
@@ -462,7 +466,7 @@ export function findCutPoint(
 	for (let i = endIndex - 1; i >= startIndex; i--) {
 		const entry = entries[i];
 		const messageTokens = sessionEntryToContextMessages(entry).reduce(
-			(sum, message) => sum + estimateTokens(message),
+			(sum, message) => sum + (isDisplayOnlySessionMessage(message) ? 0 : estimateTokens(message)),
 			0,
 		);
 		if (messageTokens === 0) continue;
@@ -482,7 +486,7 @@ export function findCutPoint(
 	while (cutIndex > startIndex) {
 		const prevEntry = entries[cutIndex - 1];
 		// Stop at compaction boundaries or context-visible entries.
-		if (prevEntry.type === "compaction" || sessionEntryToContextMessages(prevEntry).length > 0) {
+		if (prevEntry.type === "compaction" || projectContextEntry(prevEntry, undefined).length > 0) {
 			break;
 		}
 		cutIndex--;
@@ -718,7 +722,7 @@ export async function generateSummaryWithUsage(
 
 	// Serialize conversation to text so model doesn't try to continue it
 	// Convert to LLM messages first (handles custom types like bashExecution, custom, etc.)
-	const llmMessages = convertToLlm(currentMessages);
+	const llmMessages = convertToLlm(currentMessages.filter((message) => !isDisplayOnlySessionMessage(message)));
 	const conversationText = serializeConversation(llmMessages);
 
 	// Build the prompt with conversation wrapped in tags
@@ -820,7 +824,7 @@ function findProjectedCutPoint(
 	// attempt; arbitrary metadata must not move the cut past unsent input.
 	const suffix = entries.slice(cutIndex + 1, endIndex);
 	const isIntrinsicallyVisible = (entry: ProjectedSessionEntry): boolean =>
-		entry.sourceEntry.type !== "context_edit" && sessionEntryToContextMessages(entry.sourceEntry).length > 0;
+		entry.sourceEntry.type !== "context_edit" && projectContextEntry(entry.sourceEntry, undefined).length > 0;
 	const isOmitted = (entry: ProjectedSessionEntry): boolean =>
 		isIntrinsicallyVisible(entry) && entry.messages.length === 0;
 	const omittedSuffixIds = new Set(suffix.filter(isOmitted).map((entry) => entry.sourceEntry.id));
@@ -1073,7 +1077,7 @@ async function generateTurnPrefixSummary(
 	sessionId?: string,
 	customInstructions?: string,
 ): Promise<{ text: string; usage: Usage }> {
-	const llmMessages = convertToLlm(messages);
+	const llmMessages = convertToLlm(messages.filter((message) => !isDisplayOnlySessionMessage(message)));
 	const conversationText = serializeConversation(llmMessages);
 	let promptText = `# Conversation\n${conversationText}\n\n# Instructions\n${TURN_PREFIX_SUMMARIZATION_PROMPT}`;
 	if (customInstructions) {

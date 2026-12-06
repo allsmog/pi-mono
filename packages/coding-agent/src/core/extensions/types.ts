@@ -157,11 +157,35 @@ export interface KeybindingHints {
 	keyHint(keybinding: Keybinding, description: string): string;
 }
 
+/** A display-only tool row. This does not call or register a session tool. */
+export interface ExtensionDisplayTool {
+	/** Update the row in place. Only the first result is displayed. */
+	finish(result: { summary: string; ok: boolean }): void;
+}
+
+/** An in-memory block in the interactive chat, outside the session transcript. */
+export interface ExtensionDisplayStream {
+	/** Append Markdown to the current text segment without inserting a separator. */
+	appendText(delta: string): void;
+	/** Insert a tool row and start a new text segment on the next append. */
+	startTool(label: string): ExtensionDisplayTool;
+	/** Stop accepting updates and keep the current block visible. */
+	finish(): void;
+	/** Remove the block and ignore all future updates. */
+	dispose(): void;
+}
+
 /**
  * UI context for extensions to request interactive UI.
  * Each mode (interactive, RPC, print) provides its own implementation.
  */
 export interface ExtensionUIContext {
+	/**
+	 * Open a display-only block in the interactive chat. Returns undefined outside interactive mode
+	 * or if the signal is already aborted. Aborting, rebuilding the chat, or leaving the session removes the block.
+	 */
+	openDisplayStream(options: { label: string; signal?: AbortSignal }): ExtensionDisplayStream | undefined;
+
 	/** Show a selector and return the user's choice. */
 	select(title: string, options: string[], opts?: ExtensionUIDialogOptions): Promise<string | undefined>;
 

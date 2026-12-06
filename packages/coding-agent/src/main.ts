@@ -64,6 +64,7 @@ import { assertValidSessionId, SessionManager } from "./core/session-manager.ts"
 import { collectSettingsDiagnostics, deduplicateDiagnostics } from "./core/settings-diagnostics.ts";
 import { SettingsManager } from "./core/settings-manager.ts";
 import { printTimings, resetTimings, time } from "./core/timings.ts";
+import { allToolNames } from "./core/tools/index.ts";
 import { hasTrustRequiringProjectResources, ProjectTrustStore } from "./core/trust-manager.ts";
 import { builtInExtensions } from "./extensions/index.ts";
 import { loadMcpCommand } from "./extensions/mcp/cli.lazy.ts";
@@ -578,6 +579,14 @@ function buildSessionOptions(
 	// API key from CLI - set as a non-persistent runtime override
 	// (handled by caller before createAgentSession)
 
+	// A positive tool selection on the command line can override `noTools`. Ignore it in analysis
+	// mode and filter the built-in registry, while keeping the host extension's dedicated tools.
+	if (parsed.analysisMode) {
+		options.noTools = parsed.noTools ? "all" : "builtin";
+		options.excludeTools = [...allToolNames, ...(parsed.excludeTools ?? [])];
+		return { options, cliThinkingFromModel, diagnostics };
+	}
+
 	// Tools
 	if (parsed.noTools) {
 		options.noTools = "all";
@@ -606,7 +615,18 @@ export async function main(args: string[], options?: MainOptions) {
 	resetTimings();
 	// Commands and startup selectors can load user-authored themes before runtime creation.
 	setThemeJsonValidator(validateThemeJson);
-	const extensionFactories = [...builtInExtensions, ...(options?.extensionFactories ?? [])];
+	const parsed = parseArgs(args);
+	const extensionFactories = parsed.analysisMode
+		? builtInExtensions
+		: [...builtInExtensions, ...(options?.extensionFactories ?? [])];
+	if (
+		parsed.analysisMode &&
+		["auth", "config", "install", "list", "mcp", "remove", "uninstall", "update"].includes(args[0])
+	) {
+		console.error(chalk.red(`Error: --analysis-mode is not supported with ${args[0]}.`));
+		process.exitCode = 1;
+		return;
+	}
 	const offlineMode = args.includes("--offline") || isTruthyEnvFlag(process.env.PI_OFFLINE);
 	if (offlineMode) {
 		process.env.PI_OFFLINE = "1";
@@ -662,7 +682,6 @@ export async function main(args: string[], options?: MainOptions) {
 		return;
 	}
 
-	const parsed = parseArgs(args);
 	if (parsed.diagnostics.length > 0) {
 		for (const d of parsed.diagnostics) {
 			const color = d.type === "error" ? chalk.red : chalk.yellow;
@@ -707,16 +726,24 @@ export async function main(args: string[], options?: MainOptions) {
 	validateForkFlags(parsed);
 	validateSessionIdFlags(parsed);
 
-	// Run migrations (pass cwd for project-local migrations)
-	const { migratedAuthProviders: migratedProviders, deprecationWarnings } = runMigrations(cwd);
+	// Project-local migrations can change files in the workspace, so analysis mode skips them.
+	const { migratedAuthProviders: migratedProviders, deprecationWarnings } = parsed.analysisMode
+		? { migratedAuthProviders: [], deprecationWarnings: [] }
+		: runMigrations(cwd);
 	time("runMigrations");
 
-	const startupSettingsManager = SettingsManager.create(cwd, agentDir);
+	const startupSettingsManager = SettingsManager.create(cwd, agentDir, { projectTrusted: !parsed.analysisMode });
 	const startupSettingsDiagnostics = collectSettingsDiagnostics(startupSettingsManager);
 
 	// Experimental first-time setup: theme choice and analytics opt-in.
 	// Runs before any runtime services are created so the chosen settings apply everywhere.
-	if (appMode === "interactive" && !parsed.help && parsed.listModels === undefined && shouldRunFirstTimeSetup()) {
+	if (
+		!parsed.analysisMode &&
+		appMode === "interactive" &&
+		!parsed.help &&
+		parsed.listModels === undefined &&
+		shouldRunFirstTimeSetup()
+	) {
 		await showFirstTimeSetup(startupSettingsManager);
 		time("firstTimeSetup");
 	}
@@ -773,17 +800,16 @@ export async function main(args: string[], options?: MainOptions) {
 
 	const trustStore = new ProjectTrustStore(agentDir);
 	const sessionCwd = sessionManager.getCwd();
+	const projectTrustOverride = parsed.analysisMode ? false : parsed.projectTrustOverride;
 	const autoTrustOnReloadCwd =
-		parsed.projectTrustOverride === undefined && !hasTrustRequiringProjectResources(sessionCwd)
-			? sessionCwd
-			: undefined;
+		projectTrustOverride === undefined && !hasTrustRequiringProjectResources(sessionCwd) ? sessionCwd : undefined;
 	const trustPromptMode: AppMode = parsed.help || parsed.listModels !== undefined ? "print" : appMode;
 	const projectTrustByCwd = new Map<string, boolean>();
 
-	const resolvedExtensionPaths = resolveCliPaths(cwd, parsed.extensions);
-	const resolvedSkillPaths = resolveCliPaths(cwd, parsed.skills);
-	const resolvedPromptTemplatePaths = resolveCliPaths(cwd, parsed.promptTemplates);
-	const resolvedThemePaths = resolveCliPaths(cwd, parsed.themes);
+	const resolvedExtensionPaths = parsed.analysisMode ? undefined : resolveCliPaths(cwd, parsed.extensions);
+	const resolvedSkillPaths = parsed.analysisMode ? undefined : resolveCliPaths(cwd, parsed.skills);
+	const resolvedPromptTemplatePaths = parsed.analysisMode ? undefined : resolveCliPaths(cwd, parsed.promptTemplates);
+	const resolvedThemePaths = parsed.analysisMode ? undefined : resolveCliPaths(cwd, parsed.themes);
 	// Interactive mode installs and refreshes packages again on /reload, /new, /resume and /fork while the TUI
 	// draws on the terminal, where git and npm output would corrupt its screen (#11264). Their output is
 	// captured, and until the TUI starts each install is announced on stderr instead.
@@ -804,12 +830,11 @@ export async function main(args: string[], options?: MainOptions) {
 		const isInitialRuntime = sessionStartEvent === undefined;
 		const projectTrustDiagnostics: AgentSessionRuntimeDiagnostic[] = [];
 		const cachedProjectTrust = projectTrustByCwd.get(cwd);
-		const hasTrustRequiringResources = hasTrustRequiringProjectResources(cwd);
-		const shouldResolveProjectTrust =
-			parsed.projectTrustOverride === undefined && cachedProjectTrust === undefined && hasTrustRequiringResources;
+		const hasTrustRequiringResources = projectTrustOverride === undefined && hasTrustRequiringProjectResources(cwd);
+		const shouldResolveProjectTrust = cachedProjectTrust === undefined && hasTrustRequiringResources;
 		const projectTrusted = shouldResolveProjectTrust
 			? false
-			: (cachedProjectTrust ?? parsed.projectTrustOverride ?? trustStore.get(cwd) ?? !hasTrustRequiringResources);
+			: (projectTrustOverride ?? cachedProjectTrust ?? trustStore.get(cwd) ?? !hasTrustRequiringResources);
 		const runtimeSettingsManager = SettingsManager.create(cwd, agentDir, { projectTrusted });
 		const services = await createAgentSessionServices({
 			cwd,
@@ -842,6 +867,7 @@ export async function main(args: string[], options?: MainOptions) {
 					}
 				: undefined,
 			resourceLoaderOptions: {
+				analysisMode: parsed.analysisMode,
 				packageCommandOutput,
 				onPackageProgress,
 				additionalExtensionPaths: resolvedExtensionPaths,

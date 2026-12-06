@@ -62,6 +62,8 @@ export {
 	type ExtensionAPI,
 	type ExtensionCommandContext,
 	type ExtensionContext,
+	type ExtensionDisplayStream,
+	type ExtensionDisplayTool,
 	type ExtensionError,
 	type ExtensionEvent,
 	type ExtensionFactory,

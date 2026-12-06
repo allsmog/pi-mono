@@ -262,19 +262,17 @@ function findShadowedContextFile(cwd: string): string | undefined {
 export function loadProjectContextFiles(options: {
 	cwd: string;
 	agentDir: string;
+	projectTrusted?: boolean;
 }): Array<{ path: string; content: string }> {
-	const resolvedCwd = resolvePath(options.cwd);
 	const resolvedAgentDir = resolvePath(options.agentDir);
 
 	const contextFiles: Array<{ path: string; content: string }> = [];
-	const seenPaths = new Set<string>();
-
 	const globalContext = loadContextFileFromDir(resolvedAgentDir);
-	if (globalContext) {
-		contextFiles.push(globalContext);
-		seenPaths.add(globalContext.path);
-	}
+	if (globalContext) contextFiles.push(globalContext);
+	if (options.projectTrusted === false) return contextFiles;
 
+	const resolvedCwd = resolvePath(options.cwd);
+	const seenPaths = new Set(contextFiles.map((file) => file.path));
 	const ancestorContextFiles: Array<{ path: string; content: string }> = [];
 
 	const shadowedContextFile = findShadowedContextFile(resolvedCwd);
@@ -317,6 +315,8 @@ export interface DefaultResourceLoaderOptions {
 	additionalPromptTemplatePaths?: string[];
 	additionalThemePaths?: string[];
 	extensionFactories?: InlineExtension[];
+	/** Skip resource discovery and load only the host's threat-model built-in, when registered. */
+	analysisMode?: boolean;
 	noExtensions?: boolean;
 	/** Built-in extensions not to load, by name (such as `mcp`), even when settings or `-e` enable them. */
 	disabledBuiltinExtensions?: string[];
@@ -358,6 +358,7 @@ export class DefaultResourceLoader implements ResourceLoader {
 	private additionalThemePaths: string[];
 	private extensionFactories: InlineExtension[];
 	private builtinExtensions: Map<string, BuiltinExtension>;
+	private analysisMode: boolean;
 	private noExtensions: boolean;
 	private disabledBuiltinExtensions: Set<string>;
 	private noSkills: boolean;
@@ -409,7 +410,9 @@ export class DefaultResourceLoader implements ResourceLoader {
 	constructor(options: DefaultResourceLoaderOptions) {
 		this.cwd = resolvePath(options.cwd);
 		this.agentDir = resolvePath(options.agentDir);
-		this.settingsManager = options.settingsManager ?? SettingsManager.create(this.cwd, this.agentDir);
+		this.settingsManager =
+			options.settingsManager ??
+			SettingsManager.create(this.cwd, this.agentDir, { projectTrusted: !options.analysisMode });
 		this.eventBus = options.eventBus ?? createEventBus();
 		const factories = options.extensionFactories ?? [];
 		this.extensionFactories = factories.filter((input) => !isBuiltinExtension(input));
@@ -426,6 +429,7 @@ export class DefaultResourceLoader implements ResourceLoader {
 		this.additionalSkillPaths = options.additionalSkillPaths ?? [];
 		this.additionalPromptTemplatePaths = options.additionalPromptTemplatePaths ?? [];
 		this.additionalThemePaths = options.additionalThemePaths ?? [];
+		this.analysisMode = options.analysisMode ?? false;
 		this.noExtensions = options.noExtensions ?? false;
 		this.disabledBuiltinExtensions = new Set(options.disabledBuiltinExtensions);
 		this.noSkills = options.noSkills ?? false;
@@ -499,6 +503,7 @@ export class DefaultResourceLoader implements ResourceLoader {
 	}
 
 	extendResources(paths: ResourceExtensionPaths): void {
+		if (this.analysisMode) return;
 		const skillPaths = this.normalizeExtensionPaths(paths.skillPaths ?? []);
 		const promptPaths = this.normalizeExtensionPaths(paths.promptPaths ?? []);
 		const themePaths = this.normalizeExtensionPaths(paths.themePaths ?? []);
@@ -539,6 +544,7 @@ export class DefaultResourceLoader implements ResourceLoader {
 	}
 
 	async loadProjectTrustExtensions(): Promise<LoadExtensionsResult> {
+		if (this.analysisMode) return { extensions: [], errors: [], runtime: createExtensionRuntime() };
 		// Force untrusted project settings for the bootstrap pass. This keeps project-local
 		// extensions/packages out while still loading user/global and temporary CLI extensions.
 		this.settingsManager.setProjectTrusted(false);
@@ -551,6 +557,19 @@ export class DefaultResourceLoader implements ResourceLoader {
 
 		if (this.loaded) {
 			clearExtensionCache();
+		}
+
+		if (this.analysisMode) {
+			// Do not resolve packages, CLI paths, or trust callbacks before applying this policy.
+			this.settingsManager.setProjectTrusted(false);
+			await this.settingsManager.reload();
+			const path = `${BUILTIN_PATH_PREFIX}threat-model`;
+			this.extensionsResult = await this.loadExtensionPaths(
+				this.builtinExtensions.has("threat-model") ? [path] : [],
+			);
+			this.applyExtensionSourceInfo(this.extensionsResult.extensions, this.resourceMetadataByPath);
+			this.loaded = true;
+			return;
 		}
 
 		let preTrustExtensions: LoadExtensionsResult | undefined;
@@ -689,6 +708,7 @@ export class DefaultResourceLoader implements ResourceLoader {
 				: loadProjectContextFiles({
 						cwd: this.cwd,
 						agentDir: this.agentDir,
+						projectTrusted: this.settingsManager.isProjectTrusted(),
 					}),
 		};
 		const resolvedAgentsFiles = this.agentsFilesOverride ? this.agentsFilesOverride(agentsFiles) : agentsFiles;

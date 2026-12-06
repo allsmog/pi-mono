@@ -168,6 +168,58 @@ const APP_KEYBINDINGS = {
 		defaultKeys: "shift+ctrl+o",
 		description: "Tree filter: cycle backward",
 	},
+	"app.threatModel.triage": { defaultKeys: "0", description: "Threat model: show triage" },
+	"app.threatModel.jump": { defaultKeys: ":", description: "Threat model: jump to a record or view" },
+	"app.threatModel.scopes": { defaultKeys: "1", description: "Threat model: show scopes" },
+	"app.threatModel.dfd": { defaultKeys: "2", description: "Threat model: show data flows" },
+	"app.threatModel.scenarios": { defaultKeys: "3", description: "Threat model: show scenarios" },
+	"app.threatModel.mitigations": { defaultKeys: "4", description: "Threat model: show mitigations" },
+	"app.threatModel.decisions": { defaultKeys: "5", description: "Threat model: show decisions" },
+	"app.threatModel.prevView": {
+		defaultKeys: ["shift+tab", "["],
+		description: "Threat model: previous view",
+	},
+	"app.threatModel.nextView": {
+		defaultKeys: ["tab", "]"],
+		description: "Threat model: next view",
+	},
+	"app.threatModel.rowUp": { defaultKeys: "k", description: "Threat model: previous record" },
+	"app.threatModel.rowDown": { defaultKeys: "j", description: "Threat model: next record" },
+	"app.threatModel.back": { defaultKeys: "backspace", description: "Threat model: back to parent or overview" },
+	"app.threatModel.search": { defaultKeys: "/", description: "Threat model: search records" },
+	"app.threatModel.facet": { defaultKeys: "f", description: "Threat model: cycle record filters" },
+	"app.threatModel.clearFacet": { defaultKeys: "shift+f", description: "Threat model: clear record filter" },
+	"app.threatModel.mode": { defaultKeys: "m", description: "Threat model: change diagram mode" },
+	"app.threatModel.help": { defaultKeys: "?", description: "Threat model: show keyboard help" },
+	"app.threatModel.ask": {
+		defaultKeys: "a",
+		description: "Threat model: draft a chat question about the selected item",
+	},
+	"app.threatModel.exportHtml": { defaultKeys: "o", description: "Threat model: export HTML to private Pi storage" },
+	"app.threatModel.contest": {
+		defaultKeys: "c",
+		description: "Threat model: contest selected item",
+	},
+	"app.threatModel.regenerate": {
+		defaultKeys: "r",
+		description: "Threat model: regenerate",
+	},
+	"app.threatModel.panUp": {
+		defaultKeys: "alt+up",
+		description: "Threat model: scroll diagram up",
+	},
+	"app.threatModel.panDown": {
+		defaultKeys: "alt+down",
+		description: "Threat model: scroll diagram down",
+	},
+	"app.threatModel.panLeft": {
+		defaultKeys: ["alt+left", "ctrl+left"],
+		description: "Threat model: pan diagram left",
+	},
+	"app.threatModel.panRight": {
+		defaultKeys: ["alt+right", "ctrl+right"],
+		description: "Threat model: pan diagram right",
+	},
 } as const satisfies KeybindingDefinitions;
 
 export type AppKeybinding = keyof typeof APP_KEYBINDINGS;

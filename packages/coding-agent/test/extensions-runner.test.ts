@@ -29,6 +29,7 @@ import type { ModelRegistry } from "../src/core/model-registry.ts";
 import type { ScopedModel } from "../src/core/model-resolver.ts";
 import { SessionManager } from "../src/core/session-manager.ts";
 import { buildSystemPrompt } from "../src/core/system-prompt.ts";
+import { createTestUiContext } from "./suite/harness.ts";
 
 describe("ExtensionRunner", () => {
 	let tempDir: string;
@@ -563,6 +564,41 @@ describe("ExtensionRunner", () => {
 			const ctx = runner.createContext();
 			expect(ctx.mode).toBe("print");
 			expect(ctx.hasUI).toBe(false);
+		});
+
+		it("opens display streams only through a live TUI context and emits no UI prompt hooks", async () => {
+			const result = await discoverAndLoadExtensions([], tempDir, tempDir);
+			const runner = new ExtensionRunner(result.extensions, result.runtime, tempDir, sessionManager, modelRegistry);
+			const openDisplayStream = vi.fn<ExtensionUIContext["openDisplayStream"]>(() => ({
+				appendText: vi.fn(),
+				startTool: vi.fn(() => ({ finish: vi.fn() })),
+				finish: vi.fn(),
+				dispose: vi.fn(),
+			}));
+			const ui = createTestUiContext({ openDisplayStream });
+			const options = { label: "Display", signal: new AbortController().signal };
+			const emit = vi.spyOn(runner, "emit");
+
+			expect(runner.getUIContext().openDisplayStream(options)).toBeUndefined();
+			for (const mode of ["print", "rpc"] as const) {
+				runner.setUIContext(ui, mode);
+				expect(runner.getUIContext().openDisplayStream(options)).toBeUndefined();
+			}
+			expect(openDisplayStream).not.toHaveBeenCalled();
+			runner.setUIContext(ui, "tui");
+			const capturedUi = runner.getUIContext();
+			expect(capturedUi.openDisplayStream(options)).toBe(openDisplayStream.mock.results[0]?.value);
+			expect(openDisplayStream).toHaveBeenCalledOnce();
+			const [forwardedOptions] = openDisplayStream.mock.calls[0];
+			expect(forwardedOptions.label).toBe(options.label);
+			expect(forwardedOptions.signal).not.toBe(options.signal);
+			expect(forwardedOptions.signal?.aborted).toBe(false);
+			runner.invalidate();
+			expect(forwardedOptions.signal?.aborted).toBe(true);
+			expect(options.signal.aborted).toBe(false);
+			expect(capturedUi.openDisplayStream(options)).toBeUndefined();
+			await Promise.resolve();
+			expect(emit).not.toHaveBeenCalled();
 		});
 
 		it("exposes project trust state on ExtensionContext", async () => {

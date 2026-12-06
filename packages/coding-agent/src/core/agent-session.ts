@@ -319,6 +319,8 @@ export interface ExtensionBindings {
 	commandContextActions?: ExtensionCommandContextActions;
 	abortHandler?: () => void;
 	shutdownHandler?: ShutdownHandler;
+	/** Runs after the new branch is installed and before extensions receive session_tree. */
+	onTreeCommit?: () => void;
 	onError?: ExtensionErrorListener;
 }
 
@@ -497,6 +499,7 @@ export class AgentSession {
 	private _extensionCommandContextActions?: ExtensionCommandContextActions;
 	private _extensionAbortHandler?: () => void;
 	private _extensionShutdownHandler?: ShutdownHandler;
+	private _onTreeCommit?: () => void;
 	private _extensionErrorListener?: ExtensionErrorListener;
 	private _extensionErrorUnsubscriber?: () => void;
 	// Set by bindExtensions(): reload() restarts extensions only if the host started them.
@@ -3441,6 +3444,9 @@ export class AgentSession {
 		if (bindings.shutdownHandler !== undefined) {
 			this._extensionShutdownHandler = bindings.shutdownHandler;
 		}
+		if (bindings.onTreeCommit !== undefined) {
+			this._onTreeCommit = bindings.onTreeCommit;
+		}
 		if (bindings.onError !== undefined) {
 			this._extensionErrorListener = bindings.onError;
 		}
@@ -4311,6 +4317,9 @@ export class AgentSession {
 			// Update finalized context from the canonical session projection.
 			this._refreshFinalizedContext();
 			this._restoreToolsFromTranscript();
+
+			// Render the committed branch before handlers can add destination UI.
+			this._onTreeCommit?.();
 
 			// The selected context is installed; session_tree handlers may now prompt or navigate again.
 			this._branchSummaryAbortController = undefined;

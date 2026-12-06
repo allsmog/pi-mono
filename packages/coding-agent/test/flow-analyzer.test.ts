@@ -243,4 +243,58 @@ describe("project flow analyzer", () => {
 		expect(JSON.stringify(network)).not.toContain("fixture-secret");
 		expect(JSON.stringify(network)).not.toContain("fixture-token");
 	});
+
+	it("masks Rust zero-hash raw strings and JS/TS regex literals without swallowing subsequent I/O", async () => {
+		await write(
+			"src/raw/main.rs",
+			[
+				"use std::fs;",
+				"fn main() {",
+				'    let path = r"C:\\fixtures\\";',
+				'    let ignored = r"Command::new(noop)";',
+				"    let data = fs::read_to_string(path).unwrap();",
+				'    println!("{}{}", data, ignored);',
+				"}",
+			].join("\n"),
+		);
+		await write(
+			"src/regex/client.ts",
+			[
+				'const quotePattern = /"/g;',
+				'const fakeCall = /fetch\\("https:\\/\\/fake\\.invalid"\\)/;',
+				"const text = quotePattern.source + fakeCall.source;",
+				'await fetch("https://example.invalid/after-regex", { body: text, method: "POST" });',
+			].join("\n"),
+		);
+		await write("packages/env/package.json", JSON.stringify({ name: "@fixture/env" }));
+		await write("packages/env/src/index.ts", 'export const ok = fetch("https://example.invalid/env-pkg");\n');
+		await write(".env.ts", 'fetch("https://should-not-scan.invalid/dotenv");\n');
+		await write("secrets.ts", 'fetch("https://should-not-scan.invalid/secrets");\n');
+		await write("packages/env/src/secrets.ts", 'fetch("https://should-not-scan.invalid/nested-secrets");\n');
+
+		const graph = await analyzeProject(project);
+		expect(graph.files.map((file) => file.path)).toEqual([
+			"packages/env/src/index.ts",
+			"src/raw/main.rs",
+			"src/regex/client.ts",
+		]);
+		const rustComponent = graph.files.find((file) => file.path === "src/raw/main.rs")?.componentId;
+		expect(graph.edges).toContainEqual(
+			expect.objectContaining({ source: "host:filesystem", target: rustComponent, kind: "read" }),
+		);
+		expect(graph.edges).toContainEqual(
+			expect.objectContaining({ source: rustComponent, target: "host:stdout", kind: "output" }),
+		);
+		expect(graph.edges.some((edge) => edge.source === rustComponent && edge.kind === "execute")).toBe(false);
+
+		const regexComponent = graph.files.find((file) => file.path === "src/regex/client.ts")?.componentId;
+		const regexNetwork = graph.edges.find((edge) => edge.source === regexComponent && edge.kind === "network");
+		expect(regexNetwork?.count).toBe(1);
+		expect(regexNetwork?.evidence[0]).toMatchObject({ file: "src/regex/client.ts", line: 4 });
+
+		const envComponent = graph.files.find((file) => file.path === "packages/env/src/index.ts")?.componentId;
+		expect(graph.edges).toContainEqual(
+			expect.objectContaining({ source: envComponent, target: "network:services", kind: "network" }),
+		);
+	});
 });

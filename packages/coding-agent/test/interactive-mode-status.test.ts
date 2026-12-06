@@ -1,16 +1,41 @@
-import { homedir } from "node:os";
+import { createHash } from "node:crypto";
+import { mkdir, mkdtemp, realpath, rm } from "node:fs/promises";
+import { homedir, tmpdir } from "node:os";
 import * as path from "node:path";
-import { type AutocompleteProvider, CombinedAutocompleteProvider } from "@earendil-works/pi-tui";
+import type { StreamFn } from "@earendil-works/pi-agent-core";
+import { createAssistantMessageEventStream, fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
+import { registerFauxProvider } from "@earendil-works/pi-ai/compat";
+import { compileMermaidDfd, type ThreatModelWorkspace, WorkspaceStore } from "@earendil-works/pi-threat-model";
+import {
+	type AutocompleteProvider,
+	CombinedAutocompleteProvider,
+	stripTerminalSequences,
+	visibleWidth,
+} from "@earendil-works/pi-tui";
 import { beforeAll, describe, expect, test, vi } from "vitest";
 import { type Component, Container, type Focusable, type OverlayHandle, type TUI } from "../../tui/src/tui.ts";
 import { TuiMainScreen } from "../../tui/src/tui-main-screen.ts";
 import { VirtualTerminal } from "../../tui/test/virtual-terminal.ts";
-import type { AutocompleteProviderFactory } from "../src/core/extensions/types.ts";
+import { generateBranchSummary } from "../src/core/compaction/branch-summarization.ts";
+import { generateSummary } from "../src/core/compaction/compaction.ts";
+import { emitSessionShutdownEvent } from "../src/core/extensions/runner.ts";
+import type { AutocompleteProviderFactory, ExtensionUIContext } from "../src/core/extensions/types.ts";
+import { KeybindingsManager } from "../src/core/keybindings.ts";
+import { SessionManager, sessionEntryToContextMessages } from "../src/core/session-manager.ts";
 import type { QuietStartup } from "../src/core/settings-manager.ts";
 import type { SourceInfo } from "../src/core/source-info.ts";
+import threatModelExtension from "../src/extensions/threat-model/index.ts";
+import { buildStageCardMessage, createThreatModelStageDisplay } from "../src/extensions/threat-model/stream-ui.ts";
+import { inspectThreatModel } from "../src/extensions/threat-model/tui.ts";
+import { CustomEditor } from "../src/modes/interactive/components/custom-editor.ts";
+import { formatKeyText } from "../src/modes/interactive/components/keybinding-hints.ts";
+import { renderThemedMermaid } from "../src/modes/interactive/components/mermaid.ts";
 import type { AuthSelectorProvider } from "../src/modes/interactive/components/oauth-selector.ts";
+import type { TreeSelectorComponent } from "../src/modes/interactive/components/tree-selector.ts";
 import { InteractiveMode } from "../src/modes/interactive/interactive-mode.ts";
-import { initTheme } from "../src/modes/interactive/theme/theme.ts";
+import { getEditorTheme, initTheme, type Theme, theme } from "../src/modes/interactive/theme/theme.ts";
+import { createHarness, createTestUiContext, getToolResult } from "./suite/harness.ts";
+import { userMsg } from "./utilities.ts";
 
 function renderLastLine(container: Container, width = 120): string {
 	const last = container.children[container.children.length - 1];
@@ -66,6 +91,298 @@ function normalizeRenderedOutput(container: Container, width = 220): string {
 		.join("\n")
 		.trim();
 }
+
+describe("InteractiveMode display streams", () => {
+	beforeAll(() => initTheme("dark"));
+
+	function fixture() {
+		const proto = InteractiveMode.prototype;
+		const context = {
+			isInitialized: true,
+			chatContainer: new Container(),
+			outputPad: 1,
+			ui: { requestRender: vi.fn() },
+			settingsManager: { getCodeBlockIndent: () => "  " },
+			getMarkdownThemeWithSettings: Reflect.get(proto, "getMarkdownThemeWithSettings"),
+			openExtensionDisplayStream: Reflect.get(proto, "openExtensionDisplayStream"),
+			sessionManager: { buildContextEntries: () => [] },
+			renderSessionEntries: vi.fn(),
+		};
+		const createUI: (this: typeof context) => ExtensionUIContext = Reflect.get(proto, "createExtensionUIContext");
+		const rebuild: (this: typeof context) => void = Reflect.get(proto, "rebuildChatFromMessages");
+		return { context, ui: createUI.call(context), rebuild: () => rebuild.call(context) };
+	}
+
+	test("renders all Markdown chunks and resolved tools in place, then freezes on finish", () => {
+		const { ui, context } = fixture();
+		const { chatContainer } = context;
+		chatContainer.addChild(new TestFocusableComponent("BEFORE"));
+		const stream = ui.openDisplayStream({ label: "Display" })!;
+		stream.appendText("# Exact hea");
+		stream.appendText("ding\n\n```text\n  FIRST_LINE\n  SECOND_LINE\n```\n\n");
+		stream.appendText(Array.from({ length: 100 }, (_, i) => `long stream marker ${i}\n\n`).join(""));
+		const row = stream.startTool("DISPLAY_TOOL");
+		expect(normalizeRenderedOutput(chatContainer)).toContain("DISPLAY_TOOL");
+		const unfinished = stream.startTool("UNFINISHED_TOOL");
+		stream.appendText("**AFTER_TOOL**");
+		const compact = stream.startTool("COMPACT_TOOL");
+		compact.finish({ summary: "one-line result", ok: true });
+		row.finish({ summary: "summary one\nsummary two", ok: false });
+		row.finish({ summary: "DUPLICATE", ok: true });
+		chatContainer.addChild(new TestFocusableComponent("AFTER"));
+		stream.finish();
+		stream.appendText("LATE");
+		unfinished.finish({ summary: "LATE", ok: true });
+		stream.startTool("LATE").finish({ summary: "LATE", ok: true });
+
+		const output = normalizeRenderedOutput(chatContainer);
+		const markers = [
+			"BEFORE",
+			"Display",
+			"Exact heading",
+			"FIRST_LINE",
+			"SECOND_LINE",
+			"long stream marker 0",
+			"long stream marker 99",
+			"DISPLAY_TOOL",
+			"summary one",
+			"summary two",
+			"UNFINISHED_TOOL",
+			"AFTER_TOOL",
+		];
+		let offset = 0;
+		for (const marker of markers) {
+			const index = output.indexOf(marker, offset);
+			expect(index, marker).toBeGreaterThanOrEqual(offset);
+			offset = index + marker.length;
+		}
+		expect(output).toMatch(/^\s*DISPLAY_TOOL\n[ \t]*summary one\n[ \t]*summary two$/m);
+		expect(output).toMatch(/^\s*COMPACT_TOOL — one-line result$/m);
+		expect(output).toMatch(/AFTER_TOOL[\s\S]*\nAFTER$/);
+		expect(output).not.toMatch(/LATE|DUPLICATE|\*\*AFTER_TOOL/);
+		stream.dispose();
+		stream.dispose();
+		expect(normalizeRenderedOutput(chatContainer)).toBe("BEFORE\nAFTER");
+	});
+
+	test("drops aborted or rebuilt display blocks and ignores late writes", () => {
+		const { ui, context, rebuild } = fixture();
+		const controller = new AbortController();
+		const stream = ui.openDisplayStream({ label: "Abort", signal: controller.signal })!;
+		stream.appendText("output");
+		stream.finish();
+		const active = ui.openDisplayStream({ label: "Rebuild" })!;
+		const tool = active.startTool("Pending");
+		controller.abort();
+		expect(ui.openDisplayStream({ label: "Already aborted", signal: controller.signal })).toBeUndefined();
+		expect(normalizeRenderedOutput(context.chatContainer)).toContain("Rebuild");
+		expect(normalizeRenderedOutput(context.chatContainer)).not.toContain("Abort");
+		rebuild();
+		tool.finish({ summary: "LATE", ok: true });
+		active.appendText("LATE");
+		expect(context.chatContainer.children).toHaveLength(0);
+		ui.openDisplayStream({ label: "New block" })!.finish();
+		expect(normalizeRenderedOutput(context.chatContainer)).toBe("New block");
+	});
+
+	test.each([
+		{
+			label: "unseen usage",
+			metrics: { turns: 1, toolCalls: 1, retries: 0, cacheRequested: "none" },
+			segments: ["1 turns · 1 calls · 0 retries", "cache request none", "usage unseen"],
+		},
+		{
+			label: "simulated usage",
+			metrics: {
+				turns: 2,
+				toolCalls: 3,
+				retries: 1,
+				cacheRequested: "short",
+				usage: { source: "faux", turns: 2, totalTokens: 1_200 },
+			},
+			segments: [
+				"2 turns · 3 calls · 1 retries",
+				"cache request short",
+				"simulated 1,200 tokens (2/2 turns)",
+				"cache read unseen, write unseen",
+			],
+		},
+		{
+			label: "adapter usage",
+			metrics: {
+				turns: 3,
+				toolCalls: 4,
+				retries: 0,
+				cacheRequested: "short",
+				usage: { source: "provider", turns: 2, totalTokens: 2_500, cacheRead: 0, cacheWrite: 600 },
+			},
+			segments: [
+				"3 turns · 4 calls · 0 retries",
+				"cache request short",
+				"adapter 2,500 tokens (2/3 turns)",
+				"cache read 0, write 600",
+			],
+		},
+	] as const)("renders $label as an ephemeral threat-model stage activity row", ({ metrics, segments }) => {
+		const { ui, context, rebuild } = fixture();
+		const activity = createThreatModelStageDisplay(ui, "S2")!;
+		const event = { kind: "stage-metrics", stage: "S2", metrics } as const;
+		activity.onProgress({ kind: "text-delta", stage: "S2", delta: "Reviewing notebook flows" });
+		activity.onProgress({ ...event, stage: "S1" });
+		expect(normalizeRenderedOutput(context.chatContainer)).not.toContain("stage activity");
+		activity.onProgress(event);
+		activity.finish();
+		const rendered = normalizeRenderedOutput(context.chatContainer);
+		expect(rendered).toContain(`Reviewing notebook flows\n stage activity — ${segments.join(" · ")}`);
+		activity.onProgress(event);
+		expect(normalizeRenderedOutput(context.chatContainer)).toBe(rendered);
+		rebuild();
+		expect(normalizeRenderedOutput(context.chatContainer)).toBe("");
+	});
+
+	test.each(["successful", "rejected"] as const)(
+		"clears shutdown-created blocks during a %s direct reload",
+		async (outcome) => {
+			const { ui, context } = fixture();
+			const output = () => normalizeRenderedOutput(context.chatContainer);
+			const openedDuringShutdown = vi.fn();
+			const startedAfterReload = vi.fn();
+			const harness = await createHarness({
+				withConfiguredAuth: false,
+				extensionFactories: [
+					(pi) => {
+						pi.on("session_shutdown", (_event, ctx) => {
+							const stream = ctx.ui.openDisplayStream({ label: "Shutdown block" });
+							stream?.appendText("Shutdown output");
+							stream?.finish();
+							openedDuringShutdown(output());
+						});
+						pi.on("session_start", (event, ctx) => {
+							if (event.reason !== "reload") return;
+							ctx.ui.openDisplayStream({ label: "Replacement block" })?.finish();
+							startedAfterReload();
+						});
+					},
+				],
+			});
+			const atResourceReload = Promise.withResolvers<string>();
+			const releaseReload = Promise.withResolvers<void>();
+			const failure = new Error("Fixture resource reload failed");
+			vi.spyOn(harness.session.resourceLoader, "reload").mockImplementation(async () => {
+				atResourceReload.resolve(output());
+				await releaseReload.promise;
+				if (outcome === "rejected") throw failure;
+			});
+			try {
+				await harness.session.bindExtensions({ uiContext: ui, mode: "tui" });
+				const oldUI = harness.session.extensionRunner.getUIContext();
+				oldUI.openDisplayStream({ label: "Original block" })!.finish();
+				const reload = harness.session.reload();
+				const result = reload.then(
+					() => undefined,
+					(error: unknown) => error,
+				);
+				try {
+					const pendingOutput = await Promise.race([atResourceReload.promise, result]);
+					expect(openedDuringShutdown).toHaveBeenCalledExactlyOnceWith(expect.stringContaining("Shutdown output"));
+					expect(pendingOutput).toBe("");
+					expect(oldUI.openDisplayStream({ label: "Stale block" })).toBeUndefined();
+				} finally {
+					releaseReload.resolve();
+					await result;
+				}
+				if (outcome === "rejected") {
+					expect(await result).toBe(failure);
+					expect(startedAfterReload).not.toHaveBeenCalled();
+					expect(output()).toBe("");
+				} else {
+					expect(await result).toBeUndefined();
+					expect(startedAfterReload).toHaveBeenCalledOnce();
+					expect(output()).toBe("Replacement block");
+				}
+			} finally {
+				harness.cleanup();
+			}
+		},
+	);
+
+	test.each([
+		{ outcome: "successful", status: "Navigated to selected point", cancel: false },
+		{ outcome: "cancelled", status: "Navigation cancelled", cancel: true },
+	])("preserves the right display block after $outcome /tree navigation", async ({ cancel, status }) => {
+		const { ui, context } = fixture();
+		const output = () => normalizeRenderedOutput(context.chatContainer);
+		const destinationReached = vi.fn();
+		const harness = await createHarness({
+			withConfiguredAuth: false,
+			settings: { branchSummary: { skipPrompt: true } },
+			extensionFactories: [
+				(pi) => {
+					pi.on("session_before_tree", () => (cancel ? { cancel: true } : undefined));
+					pi.on("session_tree", (event, ctx) => {
+						destinationReached(event.newLeafId, output());
+						ctx.ui.openDisplayStream({ label: "Destination block" })?.finish();
+					});
+				},
+			],
+		});
+		const proto = InteractiveMode.prototype;
+		const showStatus = vi.fn<(message: string) => void>();
+		const showError = vi.fn();
+		const selector = vi.fn<(component: TreeSelectorComponent) => void>();
+		const editor = new TestFocusableComponent("Editor");
+		const host = Object.assign(context, {
+			session: harness.session,
+			sessionManager: harness.sessionManager,
+			settingsManager: harness.settingsManager,
+			ui: { ...context.ui, terminal: { rows: 24 } },
+			createExtensionUIContext: () => ui,
+			setupAutocompleteProvider: vi.fn(),
+			setupExtensionShortcuts: vi.fn(),
+			showLoadedResources: vi.fn(),
+			showStartupNoticesIfNeeded: vi.fn(),
+			showExtensionError: vi.fn(),
+			renderInitialMessages: vi.fn(),
+			showSelector: (create: (done: () => void) => { component: TreeSelectorComponent }) => {
+				selector(create(() => {}).component);
+			},
+			defaultEditor: editor,
+			editor,
+			showStatus,
+			showError,
+			flushCompactionQueue: vi.fn(),
+		});
+		const bind: (this: typeof host) => Promise<void> = Reflect.get(proto, "bindCurrentSessionExtensions");
+		const showTree: (this: typeof host, initiallySelected: string) => void = Reflect.get(proto, "showTreeSelector");
+		try {
+			const root = harness.sessionManager.appendMessage(userMsg("First message"));
+			const target = harness.sessionManager.appendMessage(userMsg("Destination draft"));
+			const oldLeaf = harness.sessionManager.appendMessage(userMsg("Current message"));
+			await bind.call(host);
+			harness.session.extensionRunner.getUIContext().openDisplayStream({ label: "Original block" })!.finish();
+			showTree.call(host, target);
+			expect(selector).toHaveBeenCalledOnce();
+			selector.mock.calls[0][0].handleInput("\r");
+			await vi.waitFor(() => expect(showStatus).toHaveBeenCalledExactlyOnceWith(status));
+			expect(showError).not.toHaveBeenCalled();
+			expect(host.showExtensionError).not.toHaveBeenCalled();
+			if (cancel) {
+				expect(harness.sessionManager.getLeafId()).toBe(oldLeaf);
+				expect(host.renderInitialMessages).not.toHaveBeenCalled();
+				expect(destinationReached).not.toHaveBeenCalled();
+				expect(output()).toBe("Original block");
+			} else {
+				expect(harness.sessionManager.getLeafId()).toBe(root);
+				expect(host.renderInitialMessages).toHaveBeenCalledOnce();
+				expect(destinationReached).toHaveBeenCalledExactlyOnceWith(root, "");
+				expect(output()).toBe("Destination block");
+				expect(editor.getText()).toBe("Destination draft");
+			}
+		} finally {
+			harness.cleanup();
+		}
+	});
+});
 
 type ExtensionFixture = {
 	path: string;
@@ -1518,4 +1835,934 @@ describe("InteractiveMode.showLoadedResources", () => {
 		expect(output).toContain("[Skill warnings]");
 		expect(output).not.toContain("[Skills]");
 	});
+});
+
+function notesWorkspace(root: string): ThreatModelWorkspace {
+	return {
+		version: 1,
+		flowGraph: {
+			version: 1,
+			project: {
+				name: "Notes",
+				root,
+				scannedAt: "2026-01-02T00:00:00.000Z",
+				gitBranch: "main",
+				fileCount: 0,
+				lineCount: 0,
+				durationMs: 0,
+				languages: [],
+			},
+			nodes: [],
+			edges: [],
+			files: [],
+			warnings: [],
+		},
+		rootScopeId: "notes",
+		focus: { scopeId: "notes", stage: "S1", record: { kind: "scope", id: "notes" } },
+		records: {
+			scopes: [
+				{
+					id: "notes",
+					title: "Notes",
+					description: "Notebook",
+					objectiveIds: [],
+					flowNodeIds: [],
+					evidenceIds: [],
+				},
+				{
+					id: "archive",
+					parentId: "notes",
+					title: "Archive",
+					description: "Archived notes",
+					objectiveIds: [],
+					flowNodeIds: [],
+					evidenceIds: [],
+				},
+			],
+			trustZones: [
+				{
+					id: "local",
+					scopeId: "notes",
+					title: "Local notebook",
+					trustAssumptions: [],
+					flowNodeIds: [],
+					evidenceIds: [],
+				},
+			],
+			objectives: [],
+			dataFlows: [],
+			scenarios: [],
+			controlObservations: [],
+			impactAssessments: [],
+			mitigationPriorities: [],
+			evidence: [],
+			contests: [],
+			decisions: [],
+		},
+		snapshots: [],
+	};
+}
+
+async function openNotesWorkbench(ui: ExtensionUIContext, createWorkspace = notesWorkspace) {
+	const base = await realpath(await mkdtemp(path.join(tmpdir(), "pi-host-test-")));
+	const directory = path.join(base, "threat-model");
+	vi.stubEnv("PI_CODING_AGENT_DIR", base);
+	const harness = await createHarness({
+		extensionFactories: [threatModelExtension],
+		settings: { compaction: { enabled: false, keepRecentTokens: 1 } },
+	});
+	const cleanup = async () => {
+		harness.cleanup();
+		await rm(base, { recursive: true, force: true });
+	};
+	try {
+		const root = await realpath(harness.tempDir);
+		await mkdir(directory, { mode: 0o700 });
+		const store = new WorkspaceStore(directory, createHash("sha256").update(root).digest("hex"));
+		const saved = await store.save(createWorkspace(root), null);
+		const errors: string[] = [];
+		await harness.session.bindExtensions({ mode: "tui", uiContext: ui, onError: ({ error }) => errors.push(error) });
+		return { harness, store, saved, errors, cleanup };
+	} catch (error) {
+		await cleanup();
+		throw error;
+	}
+}
+
+function jumpWorkspace(root: string): ThreatModelWorkspace {
+	const workspace = notesWorkspace(root);
+	workspace.focus = { scopeId: "notes", stage: "S1" };
+	workspace.records.trustZones.push({
+		...workspace.records.trustZones[0],
+		id: "archive-tray",
+		scopeId: "archive",
+		title: "Archive tray",
+	});
+	for (const [id, scopeId, zoneId] of [
+		["draft-local", "notes", "local"],
+		["draft-archive", "archive", "archive-tray"],
+	]) {
+		workspace.records.dataFlows.push({
+			id,
+			scopeId,
+			title: "Draft copy",
+			sourceZoneId: zoneId,
+			targetZoneId: zoneId,
+			dataCategories: ["Notes"],
+			flowEdgeIds: [],
+			evidenceIds: [],
+		});
+	}
+	workspace.records.scenarios.push({
+		id: "archive-retention",
+		scopeId: "archive",
+		title: "Review retention",
+		concern: "Archived notes have no stated retention period.",
+		architecturalAssumptions: [],
+		objectiveIds: [],
+		trustZoneIds: ["archive-tray"],
+		dataFlowIds: ["draft-archive"],
+		evidenceIds: [],
+	});
+	workspace.records.mitigationPriorities.push({
+		id: "document-retention",
+		scenarioId: "archive-retention",
+		recommendation: "Document retention",
+		priority: "unranked",
+		rationale: "Confirm the desired retention period first.",
+		controlObservationIds: [],
+		impactAssessmentIds: [],
+		evidenceIds: [],
+	});
+	return workspace;
+}
+
+describe("Threat model host in interactive mode", () => {
+	beforeAll(() => initTheme("dark"));
+
+	test("opens unselected live focus in Triage and keeps numeric view navigation", async () => {
+		const workspace = jumpWorkspace("/notes-fixture");
+		const width = 80;
+		const tui = new TuiMainScreen(new VirtualTerminal(width, 24));
+		const ui = createTestUiContext({
+			custom: async (factory) => {
+				const done = vi.fn();
+				const inspector = await factory(tui, theme, new KeybindingsManager(), done);
+				const frame = () => stripTerminalSequences(inspector.render(width).join("\n"));
+				const initial = frame();
+				expect(initial).toContain("Threat model · Triage");
+				expect(initial).toContain("[0 Triage]");
+				expect(initial).toContain("Unknown · Flow");
+				inspector.handleInput?.(":");
+				expect(frame()).toContain("Threat model · Jump");
+				inspector.handleInput?.("\x1b");
+				expect(frame()).toBe(initial);
+				for (const [key, view] of [
+					["1", "Scopes"],
+					["2", "DFD"],
+					["3", "Scenarios"],
+					["4", "Mitigations"],
+					["5", "Decisions"],
+					["0", "Triage"],
+				]) {
+					inspector.handleInput?.(key);
+					const rendered = frame();
+					expect(rendered).toContain(`Threat model · ${view}`);
+					expect(rendered).toContain(`[${key} ${view}]`);
+				}
+				expect(done).not.toHaveBeenCalled();
+				inspector.handleInput?.("\x1b");
+				expect(done).toHaveBeenCalledExactlyOnceWith({ focus: workspace.focus });
+				return done.mock.calls[0][0];
+			},
+		});
+		const harness = await createHarness({ withConfiguredAuth: false });
+		try {
+			await harness.session.bindExtensions({ mode: "tui", uiContext: ui });
+			expect(await inspectThreatModel(harness.session.extensionRunner.createContext(), workspace, {})).toEqual({
+				focus: workspace.focus,
+			});
+		} finally {
+			harness.cleanup();
+		}
+	});
+
+	test.each([
+		{ query: "@archive", view: "Scopes", stage: "S1", kind: "scope", id: "archive" },
+		{ query: "#draft-archive", view: "DFD", stage: "S2", kind: "data-flow", id: "draft-archive" },
+		{ query: "!archive-retention", view: "Scenarios", stage: "S3", kind: "scenario", id: "archive-retention" },
+		{
+			query: "+document-retention",
+			view: "Mitigations",
+			stage: "S6",
+			kind: "mitigation-priority",
+			id: "document-retention",
+		},
+	])("jumps locally to the exact canonical record for $query", async ({ query, view, stage, kind, id }) => {
+		const width = 96;
+		const height = 30;
+		const tui = new TuiMainScreen(new VirtualTerminal(width, height));
+		const keys = new KeybindingsManager({ "app.threatModel.jump": "p" });
+		const focus = { scopeId: "archive", stage, record: { kind, id } };
+		const select = vi.fn<ExtensionUIContext["select"]>().mockResolvedValue("Inspect the saved draft");
+		const input = vi.fn<ExtensionUIContext["input"]>();
+		const confirm = vi.fn<ExtensionUIContext["confirm"]>();
+		const notify = vi.fn<ExtensionUIContext["notify"]>();
+		let store: WorkspaceStore;
+		let beforeJump: Awaited<ReturnType<WorkspaceStore["load"]>>;
+		const ui = createTestUiContext({
+			select,
+			input,
+			confirm,
+			notify,
+			custom: async (factory) => {
+				// Opening the workbench can refresh the static survey before browsing starts.
+				beforeJump = await store.load();
+				const done = vi.fn();
+				const inspector = await factory(tui, theme, keys, done);
+				const press = (...inputs: string[]) => {
+					for (const key of inputs) inspector.handleInput?.(key);
+					const lines = inspector.render(width);
+					expect(lines.length).toBeLessThanOrEqual(height - 4);
+					expect(lines.every((line) => visibleWidth(line) <= width)).toBe(true);
+					return lines.map(stripTerminalSequences).join("\n");
+				};
+				const initial = press();
+				expect(initial).toContain("p jump");
+				expect(press(":")).toBe(initial);
+				expect(press("p", ...">regenerate", "\r")).toContain("No matching records or commands.");
+				expect(press("\x1b")).toBe(initial);
+				const command = press("p", ...">decisions");
+				expect(command).toContain("→ command · Decisions");
+				expect(command).toContain("Local navigation");
+				expect(press("\r")).toContain("Threat model · Decisions");
+
+				if (kind === "data-flow") {
+					const duplicates = press("p", ..."#Draft copy");
+					expect(duplicates).toContain("→ flow · Draft copy · Notes");
+					expect(duplicates).toContain("flow · Draft copy · Archive");
+					expect(press("\x1b[B")).toContain("Archive · draft-archive");
+					expect(press("\x1b")).toContain("Threat model · Decisions");
+				}
+				const preview = press("p", ...query);
+				expect(preview).toContain(`Archive · ${id}`);
+				const opened = press("\r");
+				expect(opened).toContain(`Threat model · ${view}`);
+				expect(opened).toContain("Notes › Archive");
+				expect(opened).toContain(`${kind} ${id} ·`);
+				expect(done).not.toHaveBeenCalled();
+				press("\x1b"); // Close record details without closing the inspector.
+				expect(done).not.toHaveBeenCalled();
+				press("\x1b");
+				expect(done).toHaveBeenCalledExactlyOnceWith({ focus });
+				return done.mock.calls[0][0];
+			},
+		});
+		const { harness, store: workbenchStore, errors, cleanup } = await openNotesWorkbench(ui, jumpWorkspace);
+		store = workbenchStore;
+		const modelTurn = vi.fn(() => fauxAssistantMessage("Unexpected model turn while browsing."));
+		try {
+			harness.setResponses([modelTurn]);
+			await harness.session.prompt("/threat-model");
+			expect(select).toHaveBeenCalledOnce();
+			expect(input).not.toHaveBeenCalled();
+			expect(confirm).not.toHaveBeenCalled();
+			expect(notify).not.toHaveBeenCalled();
+			expect(modelTurn).not.toHaveBeenCalled();
+			expect(beforeJump).toBeDefined();
+			expect((await store.load())?.workspace).toEqual({ ...beforeJump?.workspace, focus });
+			expect(errors).toEqual([]);
+		} finally {
+			await cleanup();
+		}
+	});
+
+	test("opens an editable unsent threat-model chat draft and returns to the exact snapshot record", async () => {
+		const terminal = new VirtualTerminal(96, 30);
+		const ui: TUI = new TuiMainScreen(terminal);
+		const keybindings = new KeybindingsManager({ "app.threatModel.ask": "q" });
+		const editor = new CustomEditor(ui, getEditorTheme(), keybindings);
+		const onSubmit = vi.fn<(text: string) => void>();
+		editor.onSubmit = onSubmit;
+		const editorContainer = new Container();
+		const widgetContainerAbove = new Container();
+		const proto = InteractiveMode.prototype;
+		const host = {
+			ui,
+			editor,
+			editorContainer,
+			keybindings,
+			widgetContainerAbove,
+			widgetContainerBelow: new Container(),
+			extensionWidgetsAbove: new Map<string, Component>(),
+			extensionWidgetsBelow: new Map<string, Component>(),
+			extensionDialogs: [],
+			programStatus: { setBlocked: vi.fn() },
+			disposeActiveSelector: Reflect.get(proto, "disposeActiveSelector"),
+			pushExtensionDialog: Reflect.get(proto, "pushExtensionDialog"),
+			removeExtensionDialog: Reflect.get(proto, "removeExtensionDialog"),
+			showTopExtensionDialog: Reflect.get(proto, "showTopExtensionDialog"),
+			showExtensionCustom: Reflect.get(proto, "showExtensionCustom"),
+			setExtensionWidget: Reflect.get(proto, "setExtensionWidget"),
+			renderWidgets: Reflect.get(proto, "renderWidgets"),
+			renderWidgetContainer: Reflect.get(proto, "renderWidgetContainer"),
+		};
+		const createUI: (this: typeof host) => ExtensionUIContext = Reflect.get(proto, "createExtensionUIContext");
+		const { custom, setWidget, getEditorText, setEditorText } = createUI.call(host);
+		const notify = vi.fn<ExtensionUIContext["notify"]>();
+		const workbenchUI = createTestUiContext({
+			custom,
+			setWidget,
+			getEditorText,
+			setEditorText,
+			notify,
+			select: async () => "Inspect the saved draft",
+		});
+		const snapshotId = "notes-review";
+		const { harness, store, errors, cleanup } = await openNotesWorkbench(workbenchUI, (root) => {
+			const workspace = jumpWorkspace(root);
+			const [selected] = workspace.records.scenarios;
+			workspace.records.scenarios.unshift({ ...selected, id: "other-retention", concern: "A second notebook." });
+			workspace.snapshots.push({
+				id: snapshotId,
+				scopeId: "archive",
+				stage: "S1",
+				revision: 1,
+				capturedAt: workspace.flowGraph.project.scannedAt,
+				records: structuredClone(workspace.records),
+			});
+			selected.title = "Live retention notes";
+			workspace.focus = { scopeId: "archive", stage: "S1", record: { kind: "scope", id: "archive" }, snapshotId };
+			return workspace;
+		});
+		const modelTurn = vi.fn(() => fauxAssistantMessage("Unexpected model turn while drafting."));
+		const press = (...keys: string[]) => {
+			for (const key of keys) terminal.sendInput(key);
+		};
+		const frame = () => normalizeRenderedOutput(editorContainer, terminal.columns);
+		const waitForInspector = () => vi.waitFor(() => expect(frame()).toContain("Read-only snapshot"));
+		editorContainer.addChild(editor);
+		ui.addChild(widgetContainerAbove);
+		ui.addChild(editorContainer);
+		ui.setFocus(editor);
+		ui.start();
+		try {
+			harness.setResponses([modelTurn]);
+			const entries = structuredClone(harness.sessionManager.getBranch());
+			const open = harness.session.prompt("/threat-model");
+			await waitForInspector();
+			const before = await store.load();
+			press(":", ..."!archive-retention", "\r");
+			expect(frame()).toContain("scenario archive-retention ·");
+			press("f", "f", "f", "/", ..."stated retention", "\r", "\r");
+			const inspected = frame();
+			expect(inspected).toContain("Threat model · Scenarios");
+			expect(inspected).toContain("Notes › Archive");
+			expect(inspected).toContain("Filter: Unknown · Search: stated retention");
+			expect(inspected).toContain("scenario archive-retention ·");
+			expect(inspected).toContain("Archived notes have no stated retention period.");
+			expect(inspected).not.toContain("Live retention notes");
+			press("a");
+			expect(frame()).toBe(inspected);
+			press("q");
+			await open;
+
+			const coordinates = [
+				"Scope ID: archive",
+				"Stage: S3",
+				"Record: scenario archive-retention",
+				`Snapshot ID: ${snapshotId} (read-only)`,
+			];
+			const draft = [
+				"What should I check in this snapshot? Model queries use live data.",
+				"Threat model coordinates (identifiers only):",
+				...coordinates,
+			].join("\n");
+			expect(editor.getText()).toBe(draft);
+			await flushTui(ui, terminal);
+			const chat = terminal.getViewport().join("\n");
+			expect(chat).toContain("Threat model · Chat draft (not sent)");
+			for (const line of coordinates) expect(chat).toContain(line);
+			expect(chat).not.toContain("Archived notes have no stated retention period.");
+			press(..." Please review.");
+			const editedDraft = `${draft} Please review.`;
+			expect(editor.getText()).toBe(editedDraft);
+			expect(await store.load()).toEqual(before);
+
+			const resume = harness.session.prompt("/threat-model");
+			await waitForInspector();
+			expect(frame()).toBe(inspected);
+			expect(normalizeRenderedOutput(widgetContainerAbove)).not.toContain("Chat draft");
+			press("\x1b", "\x1b", "\x1b"); // Details, filters, then the inspector.
+			await resume;
+			expect(editor.getText()).toBe(editedDraft);
+			expect(await store.load()).toEqual(before);
+			expect(harness.sessionManager.getBranch()).toEqual(entries);
+			expect(onSubmit).not.toHaveBeenCalled();
+			expect(modelTurn).not.toHaveBeenCalled();
+			expect(notify).not.toHaveBeenCalled();
+			expect(errors).toEqual([]);
+		} finally {
+			ui.stop();
+			await cleanup();
+		}
+	});
+
+	test("clears queued threat-model navigation when the chat run is aborted", async () => {
+		const select = vi.fn<ExtensionUIContext["select"]>();
+		select.mockResolvedValueOnce("Inspect the saved draft").mockResolvedValueOnce("Approve");
+		const notify = vi.fn<ExtensionUIContext["notify"]>();
+		const { harness, store, saved, errors, cleanup } = await openNotesWorkbench(
+			createTestUiContext({ select, notify }),
+		);
+		const followUp = Promise.withResolvers<void>();
+		try {
+			await harness.session.prompt("/threat-model");
+			const opened = await store.load();
+			expect(opened?.workspace.focus).toEqual(saved.workspace.focus);
+			expect(opened?.workspace.records).toEqual(saved.workspace.records);
+			expect(opened?.workspace.snapshots).toEqual(saved.workspace.snapshots);
+			const streaming = vi.fn();
+			harness.setResponses([
+				fauxAssistantMessage(fauxToolCall("tm_drill", { scopeId: "archive" }), { stopReason: "toolUse" }),
+				async () => {
+					streaming();
+					await followUp.promise;
+					return fauxAssistantMessage("The archive is ready to review.");
+				},
+			]);
+			const prompt = harness.session.prompt("Open the Archive scope after this turn.");
+			try {
+				await vi.waitFor(() => expect(streaming).toHaveBeenCalledOnce());
+				expect(getToolResult(harness, "tm_drill").details).toMatchObject({ status: "queued" });
+			} finally {
+				const abort = harness.session.abort();
+				followUp.resolve();
+				await Promise.all([abort, prompt]);
+			}
+			expect(harness.eventsOfType("agent_settled").at(-1)?.aborted).toBe(true);
+			expect(await store.load()).toEqual(opened);
+			expect(notify).not.toHaveBeenCalled();
+
+			// The workbench must be available immediately, before another chat run can clear pending work.
+			select.mockResolvedValueOnce("Inspect the saved draft");
+			await harness.session.prompt("/threat-model");
+			expect(select).toHaveBeenCalledTimes(3);
+			expect(notify).not.toHaveBeenCalled();
+
+			select.mockResolvedValueOnce("Decline");
+			harness.setResponses([
+				fauxAssistantMessage(fauxToolCall("tm_drill", { scopeId: "archive" }), { stopReason: "toolUse" }),
+				fauxAssistantMessage("The notebook stays open."),
+			]);
+			await harness.session.prompt("Ask again before opening the Archive scope.");
+			expect(select).toHaveBeenCalledTimes(4);
+			expect(getToolResult(harness, "tm_drill").details).toMatchObject({ status: "declined" });
+			expect(harness.eventsOfType("agent_settled").at(-1)?.aborted).toBe(false);
+			expect(await store.load()).toEqual(opened);
+			expect(notify).not.toHaveBeenCalled();
+			expect(errors).toEqual([]);
+		} finally {
+			await cleanup();
+		}
+	});
+
+	test.each(["quit", "resume"] as const)(
+		"persists the highlighted DFD record after selecting DFD and pressing Escape, then clears status on %s",
+		async (reason) => {
+			const terminal = new VirtualTerminal(100, 24);
+			const tui: TUI = new TuiMainScreen(terminal);
+			const frames: string[] = [];
+			const keys = new KeybindingsManager();
+			const setStatus = vi.fn<ExtensionUIContext["setStatus"]>();
+			const ui = createTestUiContext({
+				setStatus,
+				select: async () => "Inspect the saved draft",
+				custom: async <T>(
+					factory: (
+						tui: TUI,
+						theme: Theme,
+						keys: KeybindingsManager,
+						done: (result: T) => void,
+					) => Component | Promise<Component>,
+				) => {
+					const done = vi.fn<(result: T) => void>();
+					const inspector = await factory(tui, theme, keys, done);
+					tui.addChild(inspector);
+					tui.setFocus(inspector);
+					tui.start();
+					try {
+						await flushTui(tui, terminal);
+						frames.push(terminal.getViewport().join("\n"));
+						terminal.sendInput("2");
+						await flushTui(tui, terminal);
+						frames.push(terminal.getViewport().join("\n"));
+						terminal.sendInput("\x1b");
+						await vi.waitFor(() => expect(done).toHaveBeenCalledOnce());
+						return done.mock.calls[0][0];
+					} finally {
+						tui.stop();
+					}
+				},
+			});
+			const { harness, store, saved, errors, cleanup } = await openNotesWorkbench(ui);
+			try {
+				await harness.session.prompt("/threat-model");
+				expect(frames[0]).toContain("→ Scope: Notes");
+				expect(frames[1]).toContain("Threat model · DFD");
+				expect(frames[1]).toContain("→ Zone · Unlinked: Local notebook");
+				const after = await store.load();
+				expect(after?.workspace).toMatchObject({
+					rootScopeId: saved.workspace.rootScopeId,
+					records: saved.workspace.records,
+					snapshots: saved.workspace.snapshots,
+					surveyFingerprints: [],
+					focus: { scopeId: "notes", stage: "S2", record: { kind: "trust-zone", id: "local" } },
+				});
+				expect(setStatus).toHaveBeenLastCalledWith("threat-model", "TM · DFD · local · pending");
+				await emitSessionShutdownEvent(harness.session.extensionRunner, { type: "session_shutdown", reason });
+				expect(setStatus).toHaveBeenLastCalledWith("threat-model", undefined);
+				if (reason === "resume") {
+					setStatus.mockClear();
+					await harness.session.extensionRunner.emit({ type: "session_start", reason });
+					expect(setStatus).not.toHaveBeenCalled();
+				}
+				expect(errors).toEqual([]);
+			} finally {
+				await cleanup();
+			}
+		},
+	);
+
+	test("uses remapped DFD controls and restores selection after local filters and Escape", async () => {
+		const workspace = notesWorkspace("/notes-fixture");
+		const [local] = workspace.records.trustZones;
+		workspace.records.trustZones.push({ ...local, id: "archive-zone", title: "Archive tray" });
+		for (const [id, title, targetZoneId] of [
+			["edit", "Local edit", local.id],
+			["share", "Shared copy", "archive-zone"],
+			["retain", "Private copy", "archive-zone"],
+		]) {
+			workspace.records.dataFlows.push({
+				id,
+				title,
+				scopeId: "notes",
+				sourceZoneId: local.id,
+				targetZoneId,
+				dataCategories: ["Notes"],
+				flowEdgeIds: [],
+				evidenceIds: [],
+			});
+		}
+		const width = 120;
+		const tui = new TuiMainScreen(new VirtualTerminal(width, 40));
+		const keys = new KeybindingsManager({
+			"app.threatModel.dfd": "d",
+			"app.threatModel.rowDown": "n",
+			"app.threatModel.help": "h",
+			"app.threatModel.search": "s",
+			"app.threatModel.facet": "v",
+			"app.threatModel.clearFacet": "q",
+			"app.threatModel.mode": "z",
+		});
+		const ui = createTestUiContext({
+			custom: async (factory) => {
+				const done = vi.fn();
+				const inspector = await factory(tui, theme, keys, done);
+				const press = (...inputs: string[]) => {
+					for (const input of inputs) inspector.handleInput?.(input);
+					return stripTerminalSequences(inspector.render(width).join("\n"));
+				};
+				const selected = /→ Boundary · Unlinked: [^\n]*Private copy/u;
+				expect(press("2")).toContain("[1 Scopes]");
+				const overview = press("d");
+				expect(overview).toContain("[d DFD]");
+				expect(overview).toContain("Level 1 · Zones");
+				for (const hint of ["h help", "z mode", "s search", "v filter"]) expect(overview).toContain(hint);
+				expect(press("h")).toContain("keyboard help");
+				expect(press("\x1b")).toBe(overview);
+				expect(press("n", "n")).toMatch(selected);
+
+				const boundary = press("v");
+				expect(boundary).toContain("Filter: Boundary");
+				expect(boundary).toMatch(selected);
+				expect(boundary).not.toContain("Local edit");
+				expect(press("/")).toBe(boundary);
+				expect(press("s", ..."discard")).toContain("! excludes): discard");
+				expect(press("\x1b")).toBe(boundary);
+				const excluded = press("s", ..."!private", "\r");
+				expect(excluded).toContain("Search: !private");
+				expect(excluded).toMatch(/→ Boundary · Unlinked: [^\n]*Shared copy/u);
+				expect(excluded).not.toContain("Private copy");
+				const searchOnly = press("q");
+				expect(searchOnly).toContain("Search: !private");
+				expect(searchOnly).toContain("Local edit");
+				expect(searchOnly).not.toContain("Filter: Boundary");
+				expect(press("\x1b")).toMatch(selected);
+
+				expect(press("z")).toContain("Level 2 · Scope");
+				expect(press("\r")).toContain("data-flow retain");
+				const withoutDetails = press("\x1b");
+				expect(withoutDetails).toContain("Level 2 · Scope");
+				expect(withoutDetails).not.toContain("data-flow retain");
+				const restored = press("\x1b");
+				expect(restored).toContain("Level 1 · Zones");
+				expect(restored).toMatch(selected);
+				expect(done).not.toHaveBeenCalled();
+				press("\x1b");
+				expect(done).toHaveBeenCalledExactlyOnceWith({
+					focus: { scopeId: "notes", stage: "S2", record: { kind: "data-flow", id: "retain" } },
+				});
+				return undefined as never;
+			},
+		});
+		const harness = await createHarness({ withConfiguredAuth: false });
+		try {
+			await harness.session.bindExtensions({ mode: "tui", uiContext: ui });
+			await inspectThreatModel(harness.session.extensionRunner.createContext(), workspace, {});
+		} finally {
+			harness.cleanup();
+		}
+	});
+
+	test("renders canonical DFD art in LR and TD, pans clipped art, and keeps the narrow record list", async () => {
+		const workspace = notesWorkspace("/notes-fixture");
+		const components = ["Notebook writer", "Local indexing process", "Archive storage"];
+		const nodes = components.map((label, index) => ({
+			id: `component-${index}`,
+			label,
+			kind: "process" as const,
+			boundary: "project" as const,
+			description: "Local notes",
+			files: [],
+			technologies: [],
+		}));
+		workspace.flowGraph.nodes = nodes;
+		workspace.records.scopes[0].flowNodeIds = nodes.map(({ id }) => id);
+		workspace.records.trustZones[0].flowNodeIds = [nodes[0].id, nodes[1].id];
+		workspace.records.trustZones.push(
+			{
+				id: "store",
+				scopeId: "notes",
+				title: "Archive",
+				flowNodeIds: [nodes[2].id],
+				trustAssumptions: [],
+				evidenceIds: [],
+			},
+			{
+				id: "remote",
+				scopeId: "notes",
+				title: "Offline review",
+				flowNodeIds: [],
+				trustAssumptions: [],
+				evidenceIds: [],
+			},
+		);
+		for (const [index, title] of ["Write notebook", "Store review notes"].entries()) {
+			const id = `write-${index}`;
+			workspace.flowGraph.edges.push({
+				id,
+				label: title,
+				source: nodes[index].id,
+				target: nodes[index + 1].id,
+				kind: "write",
+				confidence: "detected",
+				count: 1,
+				evidence: [],
+			});
+			workspace.records.dataFlows.push({
+				id,
+				title,
+				scopeId: "notes",
+				sourceZoneId: "local",
+				targetZoneId: index === 0 ? "local" : "store",
+				dataCategories: ["Notes"],
+				flowEdgeIds: [id],
+				evidenceIds: [],
+			});
+		}
+		workspace.focus = { scopeId: "notes", stage: "S2", record: { kind: "data-flow", id: "write-1" } };
+		const [shard] = compileMermaidDfd(workspace.flowGraph, workspace.records, "notes");
+		const lr = renderThemedMermaid(shard.source, theme)!;
+		const td = renderThemedMermaid(shard.source.replace(/^flowchart LR/u, "flowchart TD"), theme)!;
+		expect(lr.warnings).toEqual([]);
+		expect(td.warnings).toEqual([]);
+		const tdWidth = Math.max(64, td.width);
+		expect(lr.width).toBeGreaterThan(tdWidth);
+		const terminal = { rows: 120 };
+		const tui = { terminal, requestRender: vi.fn() } as unknown as TUI;
+		const keys = new KeybindingsManager({
+			"app.tree.foldOrUp": "b",
+			"app.tree.unfoldOrDown": "f",
+			"app.threatModel.facet": "v",
+		});
+		const ui = createTestUiContext({
+			custom: async (factory) => {
+				const result: unknown[] = [];
+				const inspector = await factory(tui, theme, keys, (value) => result.push(value));
+				for (const key of ["m", "m", "m"]) inspector.handleInput?.(key);
+				const frame = (width: number) => {
+					const lines = inspector.render(width);
+					expect(Math.max(...lines.map(visibleWidth))).toBeLessThanOrEqual(width);
+					return stripTerminalSequences(lines.join("\n"));
+				};
+				const wide = frame(lr.width + 8);
+				expect(wide).not.toMatch(
+					/Pending|Coverage unavailable|stale evidence|unavailable evidence|unverified evidence|unknown controls|project warnings/,
+				);
+				expect(wide).toContain("DFD 1/1 · Model only · Selected flow shown");
+				expect(wide).toContain("→ Boundary: Local notebook → Archive");
+				const art = (lines: string[]) => stripTerminalSequences(lines.join("\n"));
+				expect(wide).toContain(art(lr.lines));
+				expect(frame(tdWidth)).toContain(art(td.lines));
+				// Reduce height until only the horizontal art fits, then pan its column window.
+				let clipped = "";
+				for (let rows = 10; rows < 120; rows++) {
+					terminal.rows = rows;
+					clipped = frame(tdWidth);
+					if (clipped.includes("cols 1–") && !clipped.includes(" · rows ")) break;
+				}
+				expect(clipped).toContain(`cols 1–${tdWidth}/${lr.width}`);
+				const panHint = `${formatKeyText("alt+left")}/${formatKeyText("alt+right")} pan`;
+				expect(clipped).toContain(panHint);
+				expect(clipped).not.toContain("b/f pan");
+				// Remapped tree fold/unfold bindings must not hijack threat-model horizontal pan.
+				inspector.handleInput?.("f");
+				expect(frame(tdWidth)).toBe(clipped);
+				inspector.handleInput?.("\x1b[1;3C");
+				expect(frame(tdWidth)).not.toContain("cols 1–");
+				inspector.handleInput?.("\x1b[1;3D");
+				expect(frame(tdWidth)).toBe(clipped);
+				terminal.rows = 40;
+				const narrow = frame(63);
+				expect(narrow).toContain("Resize terminal to show DFD");
+				expect(narrow).toContain("→ Boundary: Local notebook → Archive");
+				expect(narrow).toContain("Zone · Unlinked: Offline review");
+				expect(narrow).not.toContain("No flow or zone records");
+				inspector.handleInput?.("\x1b");
+				expect(result).toEqual([]);
+				inspector.handleInput?.("\x1b");
+				expect(result).toEqual([{ focus: workspace.focus }]);
+				return result[0] as never;
+			},
+		});
+		const harness = await createHarness({ withConfiguredAuth: false });
+		try {
+			await harness.session.bindExtensions({ mode: "tui", uiContext: ui });
+			await inspectThreatModel(harness.session.extensionRunner.createContext(), workspace, {});
+		} finally {
+			harness.cleanup();
+		}
+	});
+
+	test("scrolls a tall DFD with configured keys without moving the selected record", async () => {
+		const workspace = notesWorkspace("/notes-fixture");
+		const [local] = workspace.records.trustZones;
+		for (let i = 1; i <= 7; i++) {
+			const id = `archive-${i}`;
+			workspace.records.trustZones.push({ ...local, id, title: `Archive ${i}` });
+			workspace.records.dataFlows.push({
+				id: `save-${i}`,
+				title: `Save notebook ${i}`,
+				scopeId: "notes",
+				sourceZoneId: i === 1 ? local.id : `archive-${i - 1}`,
+				targetZoneId: id,
+				dataCategories: [],
+				flowEdgeIds: [],
+				evidenceIds: [],
+			});
+		}
+		workspace.focus = { scopeId: "notes", stage: "S2", record: { kind: "data-flow", id: "save-1" } };
+		const width = 96;
+		const height = 17;
+		const tui: TUI = new TuiMainScreen(new VirtualTerminal(width, height));
+		const keys = new KeybindingsManager({ "app.threatModel.panUp": "u", "app.threatModel.panDown": "d" });
+		const ui = createTestUiContext({
+			custom: async (factory) => {
+				const done = vi.fn();
+				const inspector = await factory(tui, theme, keys, done);
+				for (const key of ["m", "m", "m"]) inspector.handleInput?.(key);
+				const frame = () => {
+					const lines = inspector.render(width);
+					expect(lines.length).toBeLessThanOrEqual(height - 4);
+					expect(lines.every((line) => visibleWidth(line) <= width)).toBe(true);
+					return stripTerminalSequences(lines.join("\n"));
+				};
+				const start = frame();
+				expect(start).toMatch(/DFD 1\/1 · rows 1–\d+\/\d+/u);
+				expect(start).toContain("┌");
+				expect(start).toContain("u/d scroll");
+				expect(start).not.toContain("Resize terminal");
+				inspector.handleInput?.("d");
+				const down = frame();
+				expect(down).toMatch(/DFD 1\/1 · rows (?:[2-9]|\d{2,})–\d+\/\d+/u);
+				expect(down).toContain("→ Boundary · Unlinked: Local notebook → Archive 1");
+				inspector.handleInput?.("u");
+				expect(frame()).toBe(start);
+				inspector.handleInput?.("\x1b");
+				expect(done).not.toHaveBeenCalled();
+				inspector.handleInput?.("\x1b");
+				expect(done).toHaveBeenCalledExactlyOnceWith({ focus: workspace.focus });
+				return undefined as never;
+			},
+		});
+		const harness = await createHarness({ withConfiguredAuth: false });
+		try {
+			await harness.session.bindExtensions({ mode: "tui", uiContext: ui });
+			await inspectThreatModel(harness.session.extensionRunner.createContext(), workspace, {});
+		} finally {
+			harness.cleanup();
+		}
+	});
+
+	test("renders escaped zone-only DFD labels without decoding literal entities twice", async () => {
+		const workspace = notesWorkspace("/notes-fixture");
+		const [local] = workspace.records.trustZones;
+		local.title = "(notes) [v1]";
+		workspace.records.trustZones.push({ ...local, id: "archive", title: '"Draft" #40;tag#41;' });
+		workspace.records.dataFlows.push({
+			id: "save-draft",
+			title: "Save draft",
+			scopeId: "notes",
+			sourceZoneId: "local",
+			targetZoneId: "archive",
+			dataCategories: ["Notes"],
+			flowEdgeIds: [],
+			evidenceIds: [],
+		});
+		workspace.focus = { scopeId: "notes", stage: "S2", record: { kind: "data-flow", id: "save-draft" } };
+		const [shard] = compileMermaidDfd(workspace.flowGraph, workspace.records, "notes");
+		expect(shard.source).toContain("#40;zone only#41;");
+
+		const width = 96;
+		const tui: TUI = new TuiMainScreen(new VirtualTerminal(width, 40));
+		const ui = createTestUiContext({
+			custom: async (factory) => {
+				const inspector = await factory(tui, theme, new KeybindingsManager(), () => {});
+				for (const key of ["m", "m", "m"]) inspector.handleInput?.(key);
+				const lines = inspector.render(width);
+				expect(Math.max(...lines.map(visibleWidth))).toBeLessThanOrEqual(width);
+				const frame = lines.map(stripTerminalSequences);
+				const header = frame.findIndex((line) => line.startsWith("DFD 1/1 · Model only · Selected flow shown"));
+				const firstRecord = frame.findIndex((line) => line.startsWith("→ Boundary · Unlinked:"));
+				expect(header).toBeGreaterThanOrEqual(0);
+				expect(firstRecord).toBeGreaterThan(header + 1);
+				const art = frame.slice(header + 1, firstRecord).join("\n");
+				expect(art).toContain("(zone only)");
+				expect(art).toContain("(notes)");
+				expect(art).toContain("[v1]");
+				expect(art).toContain('"Draft"');
+				expect(art).toContain("#40;tag#41;");
+				expect(art).not.toContain("(tag)");
+				expect(art).not.toContain("#40;zone only#41;");
+				return undefined as never;
+			},
+		});
+		const harness = await createHarness({ withConfiguredAuth: false });
+		try {
+			await harness.session.bindExtensions({ mode: "tui", uiContext: ui });
+			await inspectThreatModel(harness.session.extensionRunner.createContext(), workspace, {});
+		} finally {
+			harness.cleanup();
+		}
+	});
+
+	test.each(["compaction", "branch"] as const)(
+		"excludes saved UI-only receipts from %s summary requests",
+		async (kind) => {
+			const session = SessionManager.inMemory();
+			const receipt = buildStageCardMessage({ kind: "stage-complete", stage: "S2", filesRead: 17 });
+			const conversation = "Review the local notebook architecture.";
+			const annotation = "Ordinary extension context about the notebook.";
+			session.appendMessage({ role: "user", content: conversation, timestamp: 1 });
+			session.appendCustomMessageEntry(receipt.customType, receipt.content, receipt.display);
+			session.appendCustomMessageEntry("notes-context", annotation, true);
+			const entries = session.getBranch();
+			expect(entries[1]).toMatchObject({ type: "custom_message", ...receipt });
+			const faux = registerFauxProvider();
+			const streamFn = vi.fn<StreamFn>((model, _context) => {
+				const response = {
+					...fauxAssistantMessage("Notebook architecture summary"),
+					api: model.api,
+					provider: model.provider,
+					model: model.id,
+				};
+				const stream = createAssistantMessageEventStream();
+				stream.push({ type: "done", reason: "stop", message: response });
+				return stream;
+			});
+			try {
+				const model = faux.getModel();
+				if (kind === "compaction") {
+					const summary = await generateSummary(
+						entries.flatMap(sessionEntryToContextMessages),
+						model,
+						undefined,
+						undefined,
+						undefined,
+						undefined,
+						undefined,
+						undefined,
+						undefined,
+						streamFn,
+					);
+					expect(summary).toBe("Notebook architecture summary");
+				} else {
+					const result = await generateBranchSummary(entries, {
+						model,
+						streamFn,
+						signal: new AbortController().signal,
+					});
+					expect(result.summary).toContain("Notebook architecture summary");
+				}
+				expect(streamFn).toHaveBeenCalledOnce();
+				const request = JSON.stringify(streamFn.mock.calls[0][1].messages);
+				expect(request).toContain(conversation);
+				expect(request).toContain(annotation);
+				expect(request).not.toContain(receipt.content);
+			} finally {
+				faux.unregister();
+			}
+		},
+	);
 });

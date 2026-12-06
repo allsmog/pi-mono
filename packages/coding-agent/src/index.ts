@@ -100,6 +100,8 @@ export type {
 	ExtensionCommandContextActions,
 	ExtensionContext,
 	ExtensionContextActions,
+	ExtensionDisplayStream,
+	ExtensionDisplayTool,
 	ExtensionError,
 	ExtensionEvent,
 	ExtensionFactory,

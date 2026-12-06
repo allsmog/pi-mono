@@ -361,6 +361,21 @@ describe("parseArgs", () => {
 		});
 	});
 
+	describe("--analysis-mode flag", () => {
+		test("parses --analysis-mode as a built-in option", () => {
+			const result = parseArgs(["--analysis-mode", "review"]);
+			expect(result.analysisMode).toBe(true);
+			expect(result.unknownFlags.size).toBe(0);
+			expect(result.messages).toEqual(["review"]);
+		});
+
+		test("treats --analysis-mode after -- as a message", () => {
+			const result = parseArgs(["--", "--analysis-mode"]);
+			expect(result.analysisMode).toBeUndefined();
+			expect(result.messages).toEqual(["--analysis-mode"]);
+		});
+	});
+
 	describe("--no-context-files flag", () => {
 		test("parses --no-context-files flag", () => {
 			const result = parseArgs(["--no-context-files"]);

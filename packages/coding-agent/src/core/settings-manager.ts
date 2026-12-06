@@ -377,8 +377,13 @@ export class SettingsManager {
 		if (!content) {
 			return {};
 		}
-		const settings = JSON.parse(stripBom(content));
-		return SettingsManager.migrateSettings(settings);
+		const settings = SettingsManager.migrateSettings(JSON.parse(stripBom(content)));
+		if (scope === "project") {
+			// Choosing a shell and its startup commands is a user decision, even in approved projects.
+			delete settings.shellPath;
+			delete settings.shellCommandPrefix;
+		}
+		return settings;
 	}
 
 	private static tryLoadFromStorage(

@@ -40,6 +40,44 @@ describe("DefaultResourceLoader", () => {
 			expect(loader.getThemes().themes).toEqual([]);
 		});
 
+		it("loads only the host-selected built-in in analysis mode, even after reload", async () => {
+			const settingsManager = SettingsManager.inMemory({ packages: ["npm:unused-analysis-fixture"] });
+			const resolveProjectTrust = vi.fn(async () => true);
+			const threatModel = vi.fn();
+			const mcp = vi.fn();
+			const inline = vi.fn();
+			writeFileSync(join(cwd, "AGENTS.md"), "Project instructions");
+			writeFileSync(join(agentDir, "AGENTS.md"), "User instructions");
+			writeFileSync(join(agentDir, "SYSTEM.md"), "User system prompt");
+			const loader = new DefaultResourceLoader({
+				cwd,
+				agentDir,
+				settingsManager,
+				analysisMode: true,
+				extensionFactories: [
+					{ builtin: true, name: "threat-model", factory: threatModel },
+					{ builtin: true, name: "mcp", factory: mcp },
+					inline,
+				],
+				additionalExtensionPaths: ["builtin:mcp", "missing-extension.ts"],
+				additionalSkillPaths: ["missing-skill"],
+			});
+			await loader.reload({ resolveProjectTrust });
+			await loader.reload({ resolveProjectTrust });
+
+			expect(settingsManager.isProjectTrusted()).toBe(false);
+			expect(resolveProjectTrust).not.toHaveBeenCalled();
+			expect(threatModel).toHaveBeenCalledTimes(2);
+			expect(mcp).not.toHaveBeenCalled();
+			expect(inline).not.toHaveBeenCalled();
+			expect(loader.getExtensions().extensions.map((extension) => extension.path)).toEqual(["builtin:threat-model"]);
+			expect(loader.getExtensions().errors).toEqual([]);
+			expect(loader.getExtensions().warnings ?? []).toEqual([]);
+			expect(loader.getAgentsFiles().agentsFiles).toEqual([]);
+			expect(loader.getSkills()).toEqual({ skills: [], diagnostics: [] });
+			expect(loader.getSystemPrompt()).toBeUndefined();
+		});
+
 		it("should not treat a project manifest as the owner of a project extension", async () => {
 			const extensionsDir = join(cwd, ".pi", "extensions");
 			mkdirSync(extensionsDir, { recursive: true });
@@ -616,10 +654,9 @@ Project skill content`,
 			await loader.reload();
 
 			expect(loader.getSystemPrompt()).toBe("Global system prompt.");
-			expect(loader.getAgentsFiles().agentsFiles.some((file) => file.path === join(agentDir, "AGENTS.md"))).toBe(
-				true,
-			);
-			expect(loader.getAgentsFiles().agentsFiles.some((file) => file.path === join(cwd, "AGENTS.md"))).toBe(true);
+			expect(loader.getAgentsFiles().agentsFiles).toEqual([
+				{ path: join(agentDir, "AGENTS.md"), content: "Global instructions" },
+			]);
 			expect(loader.getExtensions().extensions).toHaveLength(0);
 			expect(loader.getExtensions().errors).toEqual([]);
 			expect(loader.getSkills().skills.some((skill) => skill.name === "project-skill")).toBe(false);

@@ -37,7 +37,8 @@ function codeSpan(line: string): string {
 	return `${fence}${padding}${content}${padding}${fence}`;
 }
 
-function themedLines(art: MermaidArt, theme: MermaidTheme): string[] {
+function themedLines(art: MermaidArt, theme?: MermaidTheme): string[] {
+	if (!theme) return art.plain;
 	const foreground = (color: ThemeColor) => theme.getFgAnsi(color).slice(2, -1);
 	const ansiTheme: AnsiTheme = {
 		border: foreground("borderMuted"),
@@ -60,6 +61,19 @@ function themedLines(art: MermaidArt, theme: MermaidTheme): string[] {
 		),
 	};
 	return toAnsi(displayArt, ansiTheme);
+}
+
+export interface RenderedMermaid {
+	lines: string[];
+	width: number;
+	warnings: string[];
+}
+
+/** Render Mermaid source as terminal lines, using the supplied theme when present. */
+export function renderThemedMermaid(source: string, theme?: MermaidTheme): RenderedMermaid | undefined {
+	const art = render(source);
+	if (!art) return undefined;
+	return { lines: themedLines(art, theme), width: art.width, warnings: art.warnings };
 }
 
 /** Create a transformer that replaces top-level Mermaid code blocks with Unicode terminal diagrams. */
@@ -87,7 +101,7 @@ export function createMermaidMarkdownTransformer(options: MermaidTransformerOpti
 					const styledWarning = options.theme ? options.theme.fg("warning", warning) : warning;
 					return `${token.raw}\n${codeSpan(styledWarning)}  \n`;
 				}
-				const lines = options.theme ? themedLines(art, options.theme) : art.plain;
+				const lines = themedLines(art, options.theme);
 				// Markdown hard breaks keep every diagram row on its own line.
 				return `${lines.map(codeSpan).join("  \n")}\n`;
 			})

@@ -7,6 +7,7 @@ import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { stripVTControlCharacters } from "node:util";
 import type { AgentMessage, ThinkingLevel } from "@earendil-works/pi-agent-core";
 import type { AuthEvent, AuthPrompt } from "@earendil-works/pi-ai";
 import {
@@ -31,6 +32,7 @@ import type {
 } from "@earendil-works/pi-tui";
 import * as TuiLayouts from "@earendil-works/pi-tui";
 import {
+	Box,
 	CombinedAutocompleteProvider,
 	type Component,
 	Container,
@@ -84,6 +86,8 @@ import type {
 	EditorFactory,
 	ExtensionCommandContext,
 	ExtensionContext,
+	ExtensionDisplayStream,
+	ExtensionDisplayTool,
 	ExtensionRunner,
 	ExtensionUIContext,
 	ExtensionUIDialogOptions,
@@ -467,7 +471,26 @@ interface ExtensionChangelogUpdate {
 	markdown: string;
 }
 
+function cleanDisplayText(text: string): string {
+	return stripVTControlCharacters(text)
+		.replace(/\r\n?/g, "\n")
+		.replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/g, "");
+}
+
+function disposeDisplayStreams(streams?: Set<ExtensionDisplayStream>): void {
+	if (!streams) return;
+	for (const stream of streams) stream.dispose();
+}
+
+function clearChat(chat: Container, streams?: Set<ExtensionDisplayStream>): void {
+	disposeDisplayStreams(streams);
+	chat.clear();
+}
+
+const noOpDisplayTool: ExtensionDisplayTool = { finish: () => {} };
+
 export class InteractiveMode {
+	private extensionDisplayStreams?: Set<ExtensionDisplayStream>;
 	private runtimeHost: AgentSessionRuntime;
 	private renderer: TuiMainScreen | TuiAltScreen;
 	private ui: TUI;
@@ -2133,8 +2156,6 @@ export class InteractiveMode {
 						return { cancelled: true };
 					}
 
-					this.chatContainer.clear();
-					this.renderInitialMessages();
 					if (result.editorText && !this.editor.getText().trim()) {
 						this.editor.setText(result.editorText);
 					}
@@ -2148,6 +2169,11 @@ export class InteractiveMode {
 				reload: async () => {
 					await this.handleReloadCommand();
 				},
+			},
+			onTreeCommit: () => {
+				clearChat(this.chatContainer, this.extensionDisplayStreams);
+				this.renderInitialMessages();
+				this.ui.requestRender();
 			},
 			shutdownHandler: () => {
 				this.shutdownRequested = true;
@@ -2346,7 +2372,7 @@ export class InteractiveMode {
 
 	private renderCurrentSessionState(): void {
 		this.loadedResourcesContainer.clear();
-		this.chatContainer.clear();
+		clearChat(this.chatContainer, this.extensionDisplayStreams);
 		this.pendingMessagesContainer.clear();
 		this.pendingBashComponents = [];
 		this.compactionQueuedMessages = [];
@@ -2394,7 +2420,10 @@ export class InteractiveMode {
 
 		// Create a context for shortcut handlers
 		const createContext = (): ExtensionContext => ({
-			ui: this.createExtensionUIContext(),
+			ui: {
+				...this.createExtensionUIContext(),
+				openDisplayStream: extensionRunner.getUIContext().openDisplayStream,
+			},
 			mode: "tui",
 			hasUI: true,
 			cwd: this.sessionManager.getCwd(),
@@ -2780,8 +2809,96 @@ export class InteractiveMode {
 		};
 	}
 
+	private openExtensionDisplayStream({
+		label,
+		signal,
+	}: Parameters<ExtensionUIContext["openDisplayStream"]>[0]): ExtensionDisplayStream | undefined {
+		if (!this.isInitialized || this.isShuttingDown || signal?.aborted) return undefined;
+
+		const streams = this.extensionDisplayStreams ?? new Set<ExtensionDisplayStream>();
+		this.extensionDisplayStreams = streams;
+		const block = new Container();
+		const padding = this.outputPad;
+		const heading = cleanDisplayText(label);
+		block.addChild(new Spacer(1));
+		block.addChild(new ThemedText(() => theme.fg("accent", theme.bold(heading)), padding, 0));
+		let segment: { text: string; component: Markdown } | undefined;
+		let state: "open" | "finished" | "disposed" = "open";
+		const canUpdate = () => state === "open" && !signal?.aborted && !this.isShuttingDown;
+		const stream: ExtensionDisplayStream = {
+			appendText: (delta) => {
+				if (!canUpdate() || !delta) return;
+				if (!segment) {
+					const component = new Markdown("", padding, 0, this.getMarkdownThemeWithSettings());
+					segment = { component, text: "" };
+					block.addChild(component);
+				}
+				// Keep the original segment so syntax and control sequences split across chunks are handled together.
+				segment.text += delta;
+				segment.component.setText(cleanDisplayText(segment.text));
+				this.ui.requestRender();
+			},
+			startTool: (toolLabel) => {
+				if (!canUpdate()) return noOpDisplayTool;
+				segment = undefined;
+				const title = cleanDisplayText(toolLabel);
+				let result: { summary: string; ok: boolean } | undefined;
+				const row = new Box(padding, 0, (text) =>
+					theme.bg(result === undefined ? "toolPendingBg" : result.ok ? "toolSuccessBg" : "toolErrorBg", text),
+				);
+				const content = new ThemedText(
+					() => {
+						const styledTitle = theme.fg("toolTitle", theme.bold(title));
+						if (!result?.summary) return styledTitle;
+						if (!result.summary.includes("\n")) {
+							return `${styledTitle} — ${theme.fg("toolOutput", result.summary)}`;
+						}
+						return `${styledTitle}\n${result.summary
+							.split("\n")
+							.map((line) => theme.fg("toolOutput", line))
+							.join("\n")}`;
+					},
+					0,
+					0,
+				);
+				row.addChild(content);
+				block.addChild(row);
+				this.ui.requestRender();
+				return {
+					finish: ({ summary, ok }) => {
+						if (!canUpdate() || result !== undefined) return;
+						result = { summary: cleanDisplayText(summary), ok };
+						content.invalidate();
+						this.ui.requestRender();
+					},
+				};
+			},
+			finish: () => {
+				if (!canUpdate()) return;
+				state = "finished";
+				segment = undefined;
+			},
+			dispose: () => {
+				if (state === "disposed") return;
+				state = "disposed";
+				segment = undefined;
+				signal?.removeEventListener("abort", stream.dispose);
+				streams.delete(stream);
+				this.chatContainer.removeChild(block);
+				block.clear();
+				if (!this.isShuttingDown) this.ui.requestRender();
+			},
+		};
+		streams.add(stream);
+		this.chatContainer.addChild(block);
+		signal?.addEventListener("abort", stream.dispose, { once: true });
+		this.ui.requestRender();
+		return stream;
+	}
+
 	private createExtensionUIContext(): ExtensionUIContext {
 		return {
+			openDisplayStream: (options) => this.openExtensionDisplayStream(options),
 			select: (title, options, opts) => this.showExtensionSelector(title, options, opts),
 			confirm: (title, message, opts) => this.showExtensionConfirm(title, message, opts),
 			input: (title, placeholder, opts) => this.showExtensionInput(title, placeholder, opts),
@@ -3598,7 +3715,7 @@ export class InteractiveMode {
 				} else if (event.entry.type === "compaction") {
 					const entries = this.sessionManager.buildContextEntries();
 					if (entries[0]?.id !== event.entry.id) break;
-					this.chatContainer.clear();
+					clearChat(this.chatContainer, this.extensionDisplayStreams);
 					const branch = this.sessionManager.getBranch();
 					const compactionIndex = branch.findIndex((entry) => entry.id === event.entry.id);
 					const entriesAfterCompaction = new Set(branch.slice(compactionIndex + 1).map((entry) => entry.id));
@@ -3847,7 +3964,7 @@ export class InteractiveMode {
 					if (entries[0]?.type !== "compaction") {
 						throw new Error("Completed compaction is missing from the session context");
 					}
-					this.chatContainer.clear();
+					clearChat(this.chatContainer, this.extensionDisplayStreams);
 					// The latest compaction is prepended for model context; append it below at its chronological position.
 					this.renderSessionEntries(entries.slice(1));
 					this.addMessageToChat(
@@ -4452,7 +4569,7 @@ export class InteractiveMode {
 	}
 
 	private rebuildChatFromMessages(): void {
-		this.chatContainer.clear();
+		clearChat(this.chatContainer, this.extensionDisplayStreams);
 		this.renderSessionEntries(this.sessionManager.buildContextEntries());
 	}
 
@@ -4485,6 +4602,7 @@ export class InteractiveMode {
 	private async shutdown(options?: { fromSignal?: boolean }): Promise<void> {
 		if (this.isShuttingDown) return;
 		this.isShuttingDown = true;
+		disposeDisplayStreams(this.extensionDisplayStreams);
 		// Keep signal handlers registered until terminal cleanup has completed.
 		// `signal-exit` checks the listener list during the same SIGTERM/SIGHUP
 		// dispatch and re-sends the signal if only its own listeners remain.
@@ -5866,9 +5984,6 @@ export class InteractiveMode {
 							return;
 						}
 
-						// Update UI
-						this.chatContainer.clear();
-						this.renderInitialMessages();
 						if (result.editorText && !this.editor.getText().trim()) {
 							this.editor.setText(result.editorText);
 						}
@@ -7294,6 +7409,7 @@ export class InteractiveMode {
 	}
 
 	stop(fullscreenExitOutput = this.settingsManager.getFullscreenExitOutput()): void {
+		disposeDisplayStreams(this.extensionDisplayStreams);
 		this.disposeActiveSelector();
 		if (this.settingsManager.getShowTerminalProgress()) {
 			this.ui.terminal.setProgress(false);
