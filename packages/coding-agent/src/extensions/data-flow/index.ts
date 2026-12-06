@@ -1,7 +1,7 @@
 /** Built-in project flow command; resources start only after a session begins. */
 import type { ExtensionAPI, ExtensionContext } from "../../core/extensions/types.ts";
 import { openFlowBrowser, startFlowServer } from "../../flow/server.ts";
-import { showProjectFlow } from "../../flow/tui.ts";
+import { type FlowScreenMode, showProjectFlow } from "../../flow/tui.ts";
 
 type FlowServer = Awaited<ReturnType<typeof startFlowServer>>;
 
@@ -10,9 +10,12 @@ export default function dataFlowExtension(pi: ExtensionAPI): void {
 	let runningRoot: string | undefined;
 	let lifecycle = 0;
 	let nativeScreen: AbortController | undefined;
+	let startupScreen: ReturnType<typeof setTimeout> | undefined;
 
 	const close = async (): Promise<void> => {
 		lifecycle++;
+		clearTimeout(startupScreen);
+		startupScreen = undefined;
 		nativeScreen?.abort();
 		nativeScreen = undefined;
 		const pending = running;
@@ -50,19 +53,23 @@ export default function dataFlowExtension(pi: ExtensionAPI): void {
 		}
 	};
 
-	const openNative = async (
-		ctx: ExtensionContext,
-		mode: "codeboarding" | "static" | "quick" = "codeboarding",
-	): Promise<void> => {
+	const openNative = async (ctx: ExtensionContext, mode: FlowScreenMode = "saved"): Promise<void> => {
 		if (ctx.mode !== "tui") {
-			ctx.ui.notify("/flow requires an interactive Pi terminal.", "warning");
+			ctx.ui.notify(
+				mode === "static" || mode === "codeboarding"
+					? "CodeBoarding runs need confirmation in an interactive Pi terminal; it was not started."
+					: "/flow requires an interactive Pi terminal.",
+				"warning",
+			);
 			return;
 		}
+		const runAuthorized = mode === "static" || mode === "codeboarding";
+		if (runAuthorized && !(await authorizeCodeboardingRun(ctx, mode))) return;
 		nativeScreen?.abort();
 		const controller = new AbortController();
 		nativeScreen = controller;
 		try {
-			await showProjectFlow(ctx, controller.signal, mode);
+			await showProjectFlow(ctx, controller.signal, mode, { runAuthorized });
 		} catch (error) {
 			if (!controller.signal.aborted) {
 				ctx.ui.notify(`Project flow: ${error instanceof Error ? error.message : String(error)}`, "error");
@@ -73,30 +80,74 @@ export default function dataFlowExtension(pi: ExtensionAPI): void {
 	};
 
 	pi.registerFlag("flow", {
-		description: "Open this project's data-flow screen inside the interactive Pi harness",
+		description: "Open this project's saved data-flow results inside the interactive Pi harness",
 		type: "boolean",
 		default: false,
 	});
 	pi.registerCommand("flow", {
-		description: "Explore CodeBoarding diagrams (/flow static, /flow quick, /flow web, /flow close)",
+		description:
+			"Explore saved project flow (/flow quick, /flow static, /flow full run analysis; /flow web, /flow close)",
 		handler: async (args, ctx) => {
-			if (args.trim() === "close") {
+			const subcommand = args.trim();
+			if (subcommand === "close") {
 				await close();
 				ctx.ui.setStatus("project-flow", undefined);
 				ctx.ui.notify("Project flow closed.", "info");
-			} else if (args.trim() === "web") {
+			} else if (subcommand === "web") {
 				await openWeb(ctx);
-			} else if (args.trim() === "static" || args.trim() === "quick") {
-				await openNative(ctx, args.trim() === "static" ? "static" : "quick");
-			} else if (args.trim()) {
-				ctx.ui.notify("Usage: /flow, /flow static, /flow quick, /flow web, or /flow close", "warning");
+			} else if (subcommand === "static" || subcommand === "quick") {
+				await openNative(ctx, subcommand);
+			} else if (subcommand === "full") {
+				await openNative(ctx, "codeboarding");
+			} else if (subcommand) {
+				ctx.ui.notify("Usage: /flow, /flow quick, /flow static, /flow full, /flow web, or /flow close", "warning");
 			} else {
 				await openNative(ctx);
 			}
 		},
 	});
 	pi.on("session_start", async (_event, ctx) => {
-		if (ctx.mode === "tui" && pi.getFlag("flow") === true) await openNative(ctx);
+		if (ctx.mode !== "tui" || pi.getFlag("flow") !== true) return;
+		// Session start handlers run in sequence; never hold up other extensions while the screen is open.
+		clearTimeout(startupScreen);
+		startupScreen = setTimeout(() => {
+			startupScreen = undefined;
+			void openNative(ctx);
+		}, 0);
 	});
 	pi.on("session_shutdown", async () => close());
+}
+
+/** CodeBoarding's language servers can execute project code, and full mode sends source to a model provider. */
+async function authorizeCodeboardingRun(
+	ctx: ExtensionContext,
+	mode: Extract<FlowScreenMode, "static" | "codeboarding">,
+): Promise<boolean> {
+	if (!ctx.hasUI) {
+		ctx.ui.notify(
+			"CodeBoarding runs need confirmation in an interactive Pi terminal; it was not started.",
+			"warning",
+		);
+		return false;
+	}
+	if (!ctx.isProjectTrusted()) {
+		ctx.ui.notify(
+			"CodeBoarding was not started: this project is not trusted. Run /trust first, or use /flow quick.",
+			"warning",
+		);
+		return false;
+	}
+	const lines = [
+		`CodeBoarding will start language servers in ${ctx.cwd}.`,
+		"Language servers can execute this project's build scripts and code (for example Gradle builds, Rust build scripts and proc macros, or go list).",
+		mode === "codeboarding"
+			? "Full mode also sends source code to CodeBoarding's configured model provider."
+			: "Static mode does not use a model provider.",
+	];
+	const confirmed = await ctx.ui.confirm(
+		mode === "codeboarding" ? "Run CodeBoarding full analysis?" : "Run CodeBoarding static analysis?",
+		lines.join("\n"),
+	);
+	if (!confirmed) ctx.ui.notify("CodeBoarding was not started.", "info");
+	return confirmed;
 }

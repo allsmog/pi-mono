@@ -7,8 +7,8 @@ dependencies. It does not start Pi or log in to a provider automatically.
 
 ## GitHub Codespaces
 
-1. Open [allsmog/pi-mono, branch flow/project-data-flow](https://github.com/allsmog/pi-mono/tree/flow/project-data-flow).
-2. Choose **Code → Codespaces → Create codespace on flow/project-data-flow**.
+1. Open the repository and branch that contain this configuration on GitHub.
+2. Choose **Code → Codespaces → Create codespace on** that branch.
 3. Wait for the container setup to finish, then open a terminal in VS Code.
 4. From the repository root, launch the actual Pi harness in the example project:
 
@@ -23,7 +23,11 @@ the normal Pi prompt; enter `/flow` to reopen it. In the flow screen, use
 **Project overview** above the component list to see the complete example
 graph. **Actions → Rescan project** reads the current project files again.
 
-The graph uses local static analysis and needs no model credentials. Pi's
+The graph uses local static analysis and needs no model credentials. `--flow`
+and plain `/flow` only open saved results or this quick scan. `/flow static` and
+`/flow full` run CodeBoarding, whose language servers can execute project build
+scripts (and `full` sends source to a model provider), so Pi asks for confirmation
+first and requires a trusted project. Pi's
 model-backed coding features use the normal `/login` workflow when you choose
 to use them. Codespace creation uses the GitHub account and plan shown in
 GitHub's creation dialog.

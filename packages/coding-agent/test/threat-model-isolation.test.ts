@@ -265,7 +265,7 @@ writeFileSync(join(output, "analysis.json"), ${JSON.stringify(JSON.stringify(doc
 			);
 			await chmod(executable, 0o700);
 
-			const graph = await analyzeProjectFlow(project, { mode: "static" });
+			const graph = await analyzeProjectFlow(project, { mode: "static", allowRun: true });
 			expect(graph.analysis).toMatchObject({ mode: "static" });
 			expect(JSON.parse(await readFile(observation, "utf8"))).toEqual({
 				HOME: analyzerHome,

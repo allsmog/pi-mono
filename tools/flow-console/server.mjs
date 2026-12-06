@@ -1,9 +1,10 @@
 // A single-owner web console for the real Pi TUI, using a POSIX PTY instead of emulated command output.
 import { spawn } from "node:child_process";
 import { randomBytes, timingSafeEqual } from "node:crypto";
-import { mkdir, readFile, realpath, stat, writeFile } from "node:fs/promises";
+import { constants } from "node:fs";
+import { mkdir, open, readFile, realpath, stat } from "node:fs/promises";
 import { createServer } from "node:http";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { WebSocket, WebSocketServer } from "ws";
@@ -29,9 +30,51 @@ function dimensions(message) {
     Number.isInteger(message.rows) && message.rows >= 8 && message.rows <= 200;
 }
 
-function cookieValue(request) {
+function cookieValue(request, name) {
   return (request.headers.cookie ?? "").split(";").map((part) => part.trim())
-    .find((part) => part.startsWith("pi_console="))?.slice("pi_console=".length);
+    .find((part) => part.startsWith(`${name}=`))?.slice(name.length + 1);
+}
+
+const REPLAY_LIMIT = 262144;
+
+/**
+ * Keep the newest terminal output without starting inside an escape sequence or a surrogate pair.
+ * The replay is prefixed with a terminal reset, so it must begin at a boundary the terminal can parse.
+ */
+export function trimReplay(text, limit = REPLAY_LIMIT) {
+  if (text.length <= limit) return text;
+  let start = text.length - limit;
+  const escape = text.indexOf("\u001b", start);
+  const newline = text.indexOf("\n", start);
+  if (escape !== -1 && escape - start <= 4096) start = escape;
+  else if (newline !== -1 && newline - start <= 4096) start = newline + 1;
+  else if (/[\uDC00-\uDFFF]/.test(text[start] ?? "")) start++;
+  return text.slice(start);
+}
+
+function isInside(parent, child) {
+  const path = relative(parent, child);
+  return path === "" || (path !== ".." && !path.startsWith(`..${sep}`) && !isAbsolute(path));
+}
+
+/**
+ * Record the private launch URL for a supervisor, outside Pi's agent directory and the project: the Pi
+ * process loads and its tools browse those, and the URL grants control of that same process.
+ */
+async function writeUrlFile(path, url, forbidden) {
+  const target = join(await realpath(dirname(resolve(path))), basename(path));
+  for (const directory of forbidden) {
+    if (isInside(directory, target)) {
+      throw new Error("The console URL file must be outside Pi's state directory and the project.");
+    }
+  }
+  const file = await open(target, constants.O_WRONLY | constants.O_CREAT | constants.O_TRUNC | (constants.O_NOFOLLOW ?? 0), 0o600);
+  try {
+    await file.chmod(0o600);
+    await file.writeFile(url);
+  } finally {
+    await file.close();
+  }
 }
 
 /** Start a private console; the selected project is fixed by the server operator. */
@@ -43,6 +86,10 @@ export async function startConsole(options = {}) {
   const token = options.token ?? randomBytes(32).toString("hex");
   if (!/^[a-f0-9]{64}$/.test(token)) throw new Error("PI_CONSOLE_TOKEN must contain 64 lowercase hexadecimal characters.");
   const csrfToken = randomBytes(32).toString("hex");
+  // The launch token is only exchanged for a session; it is never accepted as a cookie.
+  const sessionTtlMs = options.sessionTtlMs ?? 12 * 60 * 60 * 1000;
+  const sessions = new Map();
+  let cookieName = "pi_console";
   const host = options.host ?? "127.0.0.1";
   if (!["127.0.0.1", "localhost", "::1"].includes(host) && !options.origin) {
     throw new Error("A non-loopback console requires --origin with its HTTPS public URL.");
@@ -114,7 +161,7 @@ export async function startConsole(options = {}) {
         replay += message.data;
         replayBytes += Buffer.byteLength(message.data);
         if (replayBytes > 1024 * 1024) {
-          replay = replay.slice(-262144);
+          replay = trimReplay(replay);
           replayBytes = Buffer.byteLength(replay);
         }
       } else if (message.type === "status") {
@@ -139,6 +186,28 @@ export async function startConsole(options = {}) {
       }
     });
     lastState = { type: "status", state: "connected" };
+  }
+
+  function startBrowserSession() {
+    const id = randomBytes(32).toString("hex");
+    const now = Date.now();
+    for (const [candidate, expiresAt] of sessions) if (expiresAt <= now) sessions.delete(candidate);
+    // A single-owner console needs few sessions; the oldest are retired first.
+    while (sessions.size >= 8) sessions.delete(sessions.keys().next().value);
+    sessions.set(id, now + sessionTtlMs);
+    return id;
+  }
+
+  function sessionOf(request) {
+    const supplied = cookieValue(request, cookieName);
+    if (typeof supplied !== "string") return undefined;
+    const now = Date.now();
+    let found;
+    for (const [id, expiresAt] of sessions) {
+      if (expiresAt <= now) sessions.delete(id);
+      else if (sameSecret(supplied, id)) found = id;
+    }
+    return found;
   }
 
   function allowedOrigin(request) {
@@ -168,11 +237,11 @@ export async function startConsole(options = {}) {
         return;
       }
       if (pathname.startsWith("/auth/") && sameSecret(pathname.slice(6), token)) {
-        response.setHeader("Set-Cookie", `pi_console=${token}; Path=/; HttpOnly; SameSite=Strict${origin.startsWith("https:") ? "; Secure" : ""}`);
+        response.setHeader("Set-Cookie", `${cookieName}=${startBrowserSession()}; Path=/; Max-Age=${Math.max(1, Math.floor(sessionTtlMs / 1000))}; HttpOnly; SameSite=Strict${origin.startsWith("https:") ? "; Secure" : ""}`);
         response.writeHead(303, { Location: "/" }).end();
         return;
       }
-      if (!sameSecret(cookieValue(request), token)) {
+      if (!sessionOf(request)) {
         response.writeHead(401, { "Content-Type": "text/plain; charset=utf-8" }).end("Open the private console link printed by the server to connect to Pi.");
         return;
       }
@@ -201,13 +270,14 @@ export async function startConsole(options = {}) {
   });
   server.on("upgrade", (request, socket, head) => {
     if (closing || request.url !== "/terminal" || !allowedOrigin(request) ||
-        request.headers.origin !== origin || !sameSecret(cookieValue(request), token)) {
+        request.headers.origin !== origin || !sessionOf(request)) {
       socket.end("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
       return;
     }
-    sockets.handleUpgrade(request, socket, head, (websocket) => sockets.emit("connection", websocket));
+    const browserSession = sessionOf(request);
+    sockets.handleUpgrade(request, socket, head, (websocket) => sockets.emit("connection", websocket, browserSession));
   });
-  sockets.on("connection", (socket) => {
+  sockets.on("connection", (socket, browserSession) => {
     let authenticated = false;
     const helloTimeout = setTimeout(() => socket.close(1008, "Handshake required"), 5000);
     socket.on("error", () => {});
@@ -216,6 +286,10 @@ export async function startConsole(options = {}) {
       try { message = binary ? undefined : JSON.parse(data.toString()); } catch { /* Reject malformed input below. */ }
       if (!message || typeof message !== "object" || Array.isArray(message)) {
         socket.close(1008, "Invalid message");
+        return;
+      }
+      if (!((sessions.get(browserSession) ?? 0) > Date.now())) {
+        socket.close(1008, "Session expired");
         return;
       }
       if (!authenticated) {
@@ -261,8 +335,17 @@ export async function startConsole(options = {}) {
   const address = server.address();
   if (!address || typeof address === "string") throw new Error("Could not determine console address.");
   origin ||= `http://${host === "::1" ? "[::1]" : host}:${address.port}`;
-  // Also record the private launch URL for supervisors that capture stdout.
-  await writeFile(join(stateDirectory, "console-url.txt"), `${origin}/auth/${token}\n`, { mode: 0o600 });
+  // Browsers do not scope cookies by port; a per-port name keeps consoles on one host apart.
+  cookieName = `pi_console_${address.port}`;
+  const urlFile = options.urlFile;
+  if (urlFile) {
+    try {
+      await writeUrlFile(urlFile, `${origin}/auth/${token}\n`, [await realpath(stateDirectory), project]);
+    } catch (error) {
+      await new Promise((resolveClosed) => server.close(resolveClosed));
+      throw error;
+    }
+  }
   return {
     url: `${origin}/auth/${token}`, origin, project,
     close() {
@@ -285,17 +368,18 @@ export async function startConsole(options = {}) {
 
 if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.meta.url) {
   const args = process.argv.slice(2);
-  const options = { token: process.env.PI_CONSOLE_TOKEN, origin: process.env.PI_CONSOLE_ORIGIN, host: process.env.PI_CONSOLE_HOST, stateDirectory: process.env.PI_CONSOLE_STATE };
+  const options = { token: process.env.PI_CONSOLE_TOKEN, origin: process.env.PI_CONSOLE_ORIGIN, host: process.env.PI_CONSOLE_HOST, stateDirectory: process.env.PI_CONSOLE_STATE, urlFile: process.env.PI_CONSOLE_URL_FILE };
   for (let i = 0; i < args.length; i++) {
     const name = args[i];
     // Managed preview adds Vite's flag; this server always fails when its requested port is occupied.
     if (name === "--strictPort") continue;
-    if (!["--project", "--port", "--host", "--origin"].includes(name) || !args[i + 1]) throw new Error(`Unknown console option ${name}`);
+    if (!["--project", "--port", "--host", "--origin", "--url-file"].includes(name) || !args[i + 1]) throw new Error(`Unknown console option ${name}`);
     const value = args[++i];
     if (name === "--port") {
       if (!/^\d+$/.test(value) || Number(value) > 65535) throw new Error("Invalid port");
       options.port = Number(value);
-    } else options[name.slice(2)] = value;
+    } else if (name === "--url-file") options.urlFile = value;
+    else options[name.slice(2)] = value;
   }
   const consoleServer = await startConsole(options);
   console.log(`Pi TUI console\nProject: ${consoleServer.project}\nPrivate console: ${consoleServer.url}\nKeep the private link secret: it controls the Pi process.`);

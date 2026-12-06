@@ -25,11 +25,15 @@ If `PI_CODING_AGENT_DIR` is set, installation goes under its `codeboarding` dire
 On Windows the environment's Python executable is `.venv/Scripts/python.exe`.
 `--install-dir PATH` chooses another location; `PI_CODEBOARDING_PYTHON` can point the
 Pi runner at that environment. Re-running setup preserves a checkout at the pinned
-commit and refuses to overwrite tracked source changes or a different revision.
+commit and refuses to continue with tracked changes, untracked files (other than its
+own `.venv` and `__pycache__` output), or a different revision. The clone is staged in
+`upstream.partial`, so a failed fetch is retried cleanly on the next run.
 
 The extra pinned package `socksio==1.0.0` lets upstream HTTP clients use configured
-SOCKS proxies. Language servers and the Tokei scanner are installed by CodeBoarding
-as needed. Language-specific SDKs and a project's dependencies may also be required.
+SOCKS proxies. It is pinned by version only, not installed with `--require-hashes`,
+because no reviewed lockfile in this repository records its hashes. Language servers
+and the Tokei scanner are installed by CodeBoarding as needed. Language-specific SDKs
+and a project's dependencies may also be required.
 
 An existing CodeBoarding tool bundle can be selected with
 `PI_CODEBOARDING_TOOLS_DIR=/absolute/path/to/servers` (or the bridge's
@@ -42,13 +46,23 @@ Tokei download is reported as a setup error; TLS verification is never disabled.
 
 ## Run inside the Pi terminal UI
 
-Launch this Pi fork in the repository to inspect, then enter:
+Plain `/flow` (and `--flow` at startup) only opens saved results, or the quick
+source scanner when there are none. It never starts language servers or contacts a
+model provider. To run CodeBoarding, launch this Pi fork in the repository to inspect,
+then enter:
 
 ```text
 /flow static
 ```
 
-This runs local static analysis, or loads its saved result, without a model credential. Use
+Language servers can execute project code (Gradle builds under jdtls, Rust build
+scripts and proc macros, `go list` under gopls). Pi therefore requires a trusted
+project and asks for confirmation before every `/flow static` or `/flow full` run, and
+refuses outside an interactive terminal. Runs stop after 30 minutes by default; set
+`PI_CODEBOARDING_TIMEOUT_MS` to change the limit. A repository's committed
+`.codeboarding/analysis.json` is only loaded for trusted projects.
+
+This runs local static analysis without a model credential. Use
 Actions → Rescan for a fresh run after source changes. The screen
 shows source call relationships between components. These arrows describe which
 code calls other code; they do not establish runtime value propagation or security
@@ -61,11 +75,14 @@ the [upstream configuration instructions](https://github.com/CodeBoarding/CodeBo
 then enter:
 
 ```text
-/flow
+/flow full
 ```
 
 That path invokes CodeBoarding's own CLI and requires its own model configuration.
-It may send code context to the configured provider. Pi's model login is not
+It sends code context to the configured provider. Inherited endpoint overrides such
+as `OPENAI_BASE_URL` or `OLLAMA_HOST` are dropped unless named in
+`PI_CODEBOARDING_ENDPOINTS` (comma-separated), and python-dotenv is disabled, so a
+repository `.env` cannot redirect provider keys or source. Pi's model login is not
 automatically a CodeBoarding provider credential. A missing provider produces an
 error; the integration does not fabricate a model response.
 
@@ -91,7 +108,9 @@ uses a fresh temporary analysis cache with `skip_cache=True`; it does not load a
 pickle file supplied by the inspected repository. Upstream telemetry is disabled
 and npm lifecycle scripts are disabled. The upstream optional JavaScript workspace
 dependency installer runs only when `CODEBOARDING_INSTALL_DEPENDENCIES` is explicitly
-enabled. Its package manager can still read repository configuration.
+enabled. Pi does not forward that variable, so the installer never runs from `/flow`;
+it applies only to a direct diagnostic run like the one below. Its package manager can
+still read repository configuration.
 
 For a direct diagnostic run:
 

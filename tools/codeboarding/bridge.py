@@ -9,6 +9,7 @@ import json
 import logging
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -49,7 +50,16 @@ UPSTREAM_COMMIT = "b5341f2e2af2dd951a5bbe87cccee4c48eaf8bf8"
 UPSTREAM_VERSION = "0.15.6"
 
 
+def _exit_on_signal(signum: int, _frame: object) -> None:
+    # Raising unwinds context managers, so the temporary analysis cache is removed on cancellation.
+    # Pi also points TMPDIR at a directory it deletes itself, which covers SIGKILL.
+    raise SystemExit(128 + signum)
+
+
 def main() -> None:
+    for name in ("SIGTERM", "SIGHUP"):
+        if hasattr(signal, name):
+            signal.signal(getattr(signal, name), _exit_on_signal)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--project", type=Path, required=True, help="Repository to analyze")
     parser.add_argument("--output-dir", type=Path, required=True, help="Private output directory")
@@ -95,7 +105,8 @@ def main() -> None:
             "Check the download error above and your network/TLS configuration, or point "
             "PI_CODEBOARDING_TOOLS_DIR at a preinstalled CodeBoarding tool bundle."
         )
-    # This upstream helper is opt-in via CODEBOARDING_INSTALL_DEPENDENCIES.
+    # This upstream helper is opt-in via CODEBOARDING_INSTALL_DEPENDENCIES. Pi does not forward that
+    # variable, so it only runs in direct diagnostic invocations that set it explicitly.
     install_workspace_dependencies(project)
     scanner = ProjectScanner(project)
     scanner.scan()

@@ -1,8 +1,9 @@
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { chmod, mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, join, relative } from "node:path";
+import { delimiter, dirname, join, relative } from "node:path";
 import { promisify } from "node:util";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { importCodeboardingAnalysis, loadCodeboardingAnalysis } from "../src/flow/codeboarding.ts";
@@ -223,6 +224,30 @@ describe("CodeBoarding analysis import", () => {
 		await write(".codeboarding/analysis.json", "{ invalid");
 		await expect(loadCodeboardingAnalysis(project)).rejects.toThrow("not valid JSON");
 	});
+
+	it.skipIf(process.platform === "win32")(
+		"reads Git metadata from files without running git in the analyzed repository",
+		async () => {
+			// A repository's Git config (fsmonitor, aliases) runs inside git; a planted git on PATH stands in for it.
+			const bin = await mkdtemp(join(tmpdir(), "pi-codeboarding-git-"));
+			directories.push(bin);
+			const marker = join(bin, "git-was-run");
+			await writeFile(join(bin, "git"), `#!/bin/sh\ntouch ${JSON.stringify(marker)}\nexit 1\n`);
+			await chmod(join(bin, "git"), 0o700);
+			const commit = "0123456789abcdef0123456789abcdef01234567";
+			await write(".git/HEAD", "ref: refs/heads/feature/flow\n");
+			await write(".git/refs/heads/feature/flow", `${commit}\n`);
+			const path = process.env.PATH;
+			process.env.PATH = `${bin}${delimiter}${path ?? ""}`;
+			try {
+				const graph = await importCodeboardingAnalysis(project, analysis());
+				expect(graph.project).toMatchObject({ gitBranch: "feature/flow", gitCommit: commit });
+			} finally {
+				process.env.PATH = path;
+			}
+			expect(existsSync(marker)).toBe(false);
+		},
+	);
 
 	it.skipIf(process.platform === "win32")("rejects a pipe artifact without waiting for a writer", async () => {
 		const path = join(project, "analysis.pipe");

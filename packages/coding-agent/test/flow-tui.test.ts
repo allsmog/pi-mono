@@ -1,7 +1,11 @@
-import { KeybindingsManager, TUI_KEYBINDINGS, visibleWidth } from "@earendil-works/pi-tui";
-import { describe, expect, test, vi } from "vitest";
-import { ProjectFlowScreen, ProjectFlowView } from "../src/flow/tui.ts";
+import { type Component, KeybindingsManager, TUI_KEYBINDINGS, visibleWidth } from "@earendil-works/pi-tui";
+import { beforeEach, describe, expect, test, vi } from "vitest";
+import type { ExtensionContext } from "../src/core/extensions/types.ts";
+import { analyzeProjectFlow } from "../src/flow/project-analysis.ts";
+import { type FlowScreenMode, ProjectFlowScreen, ProjectFlowView, showProjectFlow } from "../src/flow/tui.ts";
 import type { FlowGraph } from "../src/flow/types.ts";
+
+vi.mock("../src/flow/project-analysis.ts", () => ({ analyzeProjectFlow: vi.fn() }));
 
 function graph(): FlowGraph {
 	return {
@@ -303,5 +307,108 @@ describe("native project flow analysis lifecycle", () => {
 		expect(analyze.mock.calls[1][0].refresh).toBe(true);
 		view.close();
 		expect(analyze.mock.calls[1][0].signal.aborted).toBe(true);
+	});
+});
+
+describe("terminal height and large graphs", () => {
+	test.each([1, 2, 5, 9, 10, 11, 12])("the flow screen never draws past a %i-row terminal", (rows) => {
+		const { view } = screen({ rows });
+		for (const width of [30, 80]) {
+			const lines = view.render(width);
+			expect(lines.length).toBeLessThanOrEqual(rows);
+			expect(lines.every((line) => visibleWidth(line) <= width)).toBe(true);
+		}
+		if (rows >= 10) expect(view.render(80)).toHaveLength(rows);
+	});
+
+	test.each([1, 2, 4, 5, 8, 12])("the analysis progress view never draws past a %i-row terminal", (rows) => {
+		const view = new ProjectFlowView({
+			project: "/project",
+			mode: "saved",
+			theme: { fg: (_color, text) => text, bold: (text) => text },
+			keybindings: new KeybindingsManager(TUI_KEYBINDINGS),
+			getRows: () => rows,
+			requestRender: vi.fn(),
+			done: vi.fn(),
+			analyze: () => new Promise<FlowGraph>(() => {}),
+		});
+		const lines = view.render(80);
+		expect(lines.length).toBeLessThanOrEqual(rows);
+		if (rows >= 5) {
+			expect(lines).toHaveLength(rows);
+			expect(lines.join("\n")).toContain("Saved analysis");
+		}
+		view.close();
+	});
+
+	test("connection labels use an index instead of scanning nodes on every render", async () => {
+		const data = graph();
+		const { view } = screen({
+			graph: data,
+			rescan: async () => {
+				const next = graph();
+				next.nodes[0].label = "Renamed order service";
+				return next;
+			},
+		});
+		view.handleInput("\t");
+		const find = vi.spyOn(data.nodes, "find");
+		const some = vi.spyOn(data.nodes, "some");
+		const text = view.render(100).join("\n");
+		expect(text).toContain("HTTP clients → Order service");
+		expect(find).not.toHaveBeenCalled();
+		expect(some).not.toHaveBeenCalled();
+		view.handleInput("\t");
+		view.handleInput("\r");
+		await vi.waitFor(() => expect(view.render(100).join("\n")).toContain("Rescanned"));
+		view.handleInput("\t");
+		view.handleInput("\t");
+		expect(view.render(100).join("\n")).toContain("HTTP clients → Renamed order service");
+	});
+});
+
+describe("showProjectFlow analysis authorization", () => {
+	beforeEach(() => {
+		vi.mocked(analyzeProjectFlow).mockReset();
+		vi.mocked(analyzeProjectFlow).mockResolvedValue(graph());
+	});
+
+	async function open(mode: FlowScreenMode, runAuthorized?: boolean, trusted = false) {
+		let component: Component | undefined;
+		const ctx = {
+			cwd: "/project",
+			isProjectTrusted: () => trusted,
+			ui: {
+				custom: async (
+					factory: (tui: unknown, theme: unknown, keybindings: unknown, done: () => void) => Component,
+				) => {
+					component = factory(
+						{ terminal: { rows: 30 }, requestRender: vi.fn() },
+						{ fg: (_color: string, text: string) => text, bold: (text: string) => text },
+						new KeybindingsManager(TUI_KEYBINDINGS),
+						vi.fn(),
+					);
+				},
+			},
+		} as unknown as ExtensionContext;
+		await showProjectFlow(ctx, undefined, mode, runAuthorized === undefined ? undefined : { runAuthorized });
+		await vi.waitFor(() => expect(analyzeProjectFlow).toHaveBeenCalledOnce());
+		(component as { close?(): void } | undefined)?.close?.();
+		return vi.mocked(analyzeProjectFlow).mock.calls[0];
+	}
+
+	test("the default screen opens saved results and cannot start CodeBoarding", async () => {
+		const [root, options] = await open("saved", undefined, true);
+		expect(root).toBe("/project");
+		expect(options).toMatchObject({ mode: "saved", allowRun: false, refresh: false, projectTrusted: true });
+	});
+
+	test.each(["static", "codeboarding"] as const)("%s runs only with an explicit grant", async (mode) => {
+		const [, denied] = await open(mode);
+		expect(denied).toMatchObject({ mode, allowRun: false, projectTrusted: false });
+		vi.mocked(analyzeProjectFlow).mockClear();
+		const [, granted] = await open(mode, true);
+		// An authorized run produces fresh output rather than silently reusing a saved one.
+		expect(granted).toMatchObject({ mode, allowRun: true, refresh: true });
 	});
 });

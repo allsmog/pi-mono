@@ -1,12 +1,11 @@
 /** Import CodeBoarding's versioned analysis documents into Pi's native project graph. */
-import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { constants } from "node:fs";
 import { lstat, open, realpath } from "node:fs/promises";
 import { basename, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
-import { promisify } from "node:util";
 import { type Static, Type } from "typebox";
 import { Compile } from "typebox/compile";
+import { readGitMetadata } from "./git-metadata.ts";
 import type { FlowEdge, FlowEvidence, FlowFile, FlowGraph, FlowNode } from "./types.ts";
 
 export interface CodeboardingImportOptions {
@@ -500,21 +499,4 @@ function languageFor(path: string): string {
 		scala: "Scala",
 	};
 	return names[extname(path).slice(1).toLowerCase()] ?? "Other";
-}
-
-async function readGitMetadata(root: string): Promise<{ gitBranch: string; gitCommit?: string }> {
-	const execute = promisify(execFile);
-	const [branch, commit] = await Promise.allSettled([
-		execute("git", ["-C", root, "symbolic-ref", "--short", "HEAD"], { timeout: 3000, maxBuffer: 65536 }),
-		execute("git", ["-C", root, "rev-parse", "HEAD"], { timeout: 3000, maxBuffer: 65536 }),
-	]);
-	return {
-		gitBranch:
-			branch.status === "fulfilled"
-				? clean(branch.value.stdout.trim())
-				: commit.status === "fulfilled"
-					? "Detached HEAD"
-					: "No Git repository",
-		gitCommit: commit.status === "fulfilled" ? commit.value.stdout.trim() : undefined,
-	};
 }

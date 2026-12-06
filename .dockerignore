@@ -8,3 +8,8 @@
 **/coverage
 **/__pycache__
 examples/flow-orders/data
+**/.env.*
+**/.pi
+**/auth.json
+**/*.pem
+**/*.key

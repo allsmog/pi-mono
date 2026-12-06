@@ -2,11 +2,14 @@ export interface ConsolePageOptions {
 	projectName: string;
 	websocketPath: string;
 	csrfToken: string;
+	/** Source link in the header; defaults to the upstream repository from package.json. */
+	sourceUrl?: string;
 }
 
-/** Render a browser terminal whose input and output connect to the real Pi process. */
-export function renderConsolePage(nonce: string, options: ConsolePageOptions): string {
-	const escapedNonce = nonce.replace(/[&<>"']/g, (character) => {
+const UPSTREAM_REPOSITORY = "https://github.com/earendil-works/pi";
+
+function escapeHtml(value: string): string {
+	return value.replace(/[&<>"']/g, (character) => {
 		switch (character) {
 			case "&":
 				return "&amp;";
@@ -20,6 +23,14 @@ export function renderConsolePage(nonce: string, options: ConsolePageOptions): s
 				return "&#39;";
 		}
 	});
+}
+
+/** Render a browser terminal whose input and output connect to the real Pi process. */
+export function renderConsolePage(nonce: string, options: ConsolePageOptions): string {
+	const escapedNonce = escapeHtml(nonce);
+	const source = new URL(options.sourceUrl ?? UPSTREAM_REPOSITORY);
+	if (source.protocol !== "https:") throw new Error("The console source link must use HTTPS.");
+	const escapedSource = escapeHtml(source.href);
 	const configuration = JSON.stringify(options)
 		.replace(/</g, "\\u003c")
 		.replace(/>/g, "\\u003e")
@@ -49,7 +60,7 @@ export function renderConsolePage(nonce: string, options: ConsolePageOptions): s
 <header class="topbar">
  <div class="brand" aria-label="Pi console"><span class="brand-symbol" aria-hidden="true">π</span><span class="brand-divider" aria-hidden="true">/</span><span class="brand-name">CONSOLE</span></div>
  <div class="project"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M3 7h7l2 2h9v11H3Z"/><path d="M3 7V4h7l2 3"/></svg><span class="project-name" id="project-name">Opening project</span></div>
- <div class="header-right"><span class="session-pill"><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><rect x="3" y="8" width="14" height="10" rx="2"/><path d="M6 8V6a4 4 0 0 1 8 0v2m-4 4v3"/></svg>Private session</span><a class="source-link" href="https://github.com/allsmog/pi-mono/tree/flow/project-data-flow" target="_blank" rel="noopener noreferrer" aria-label="View the Pi fork on GitHub"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="m8 7-5 5 5 5m8-10 5 5-5 5m-3-13-2 20"/></svg><span>View fork</span></a></div>
+ <div class="header-right"><span class="session-pill"><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><rect x="3" y="8" width="14" height="10" rx="2"/><path d="M6 8V6a4 4 0 0 1 8 0v2m-4 4v3"/></svg>Private session</span><a class="source-link" href="${escapedSource}" target="_blank" rel="noopener noreferrer" aria-label="View the Pi source"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="m8 7-5 5 5 5m8-10 5 5-5 5m-3-13-2 20"/></svg><span>View source</span></a></div>
 </header>
 <main class="workspace">
  <section class="heading" aria-label="Session details"><div><div class="eyebrow">Interactive agent harness</div><h1>Live Pi console</h1><p class="description">Explore the project, inspect its data flow, and work directly in Pi.</p></div><div class="connection" id="connection" data-state="connecting" role="status" aria-live="polite"><span class="connection-dot"></span><span id="connection-label">Connecting</span></div></section>

@@ -9,6 +9,7 @@ import pty
 import select
 import signal
 import struct
+import subprocess
 import sys
 import termios
 import time
@@ -17,6 +18,74 @@ import time
 def emit(value):
     sys.stdout.write(json.dumps(value, ensure_ascii=True) + "\n")
     sys.stdout.flush()
+
+
+def related_processes(leader):
+    """Pi's descendants, including detached ones in their own sessions, and orphans left in Pi's session."""
+    try:
+        listing = subprocess.run(
+            ["ps", "-A", "-o", "pid=,ppid="], capture_output=True, text=True, timeout=5, check=False
+        ).stdout
+    except (OSError, subprocess.SubprocessError):
+        return set()
+    children = {}
+    pids = []
+    for line in listing.splitlines():
+        fields = line.split()
+        if len(fields) == 2 and fields[0].isdigit() and fields[1].isdigit():
+            pid, parent = int(fields[0]), int(fields[1])
+            pids.append(pid)
+            children.setdefault(parent, []).append(pid)
+    found = set()
+    pending = [leader]
+    while pending:
+        for child in children.get(pending.pop(), []):
+            if child not in found:
+                found.add(child)
+                pending.append(child)
+    for pid in pids:
+        try:
+            if os.getsid(pid) == leader:
+                found.add(pid)
+        except OSError:
+            pass
+    found.discard(os.getpid())
+    return found
+
+
+def signal_processes(pids, signum):
+    # Signal whole groups first so a process cannot fork past the per-process signals.
+    groups = set()
+    for pid in pids:
+        try:
+            groups.add(os.getpgid(pid))
+        except OSError:
+            pass
+    groups.discard(os.getpgrp())
+    for group in groups:
+        try:
+            os.killpg(group, signum)
+        except OSError:
+            pass
+    for pid in pids:
+        try:
+            os.kill(pid, signum)
+        except OSError:
+            pass
+
+
+def alive(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    try:
+        with open(f"/proc/{pid}/stat", encoding="ascii", errors="replace") as stat:
+            return stat.read().rsplit(")", 1)[1].split()[0] != "Z"
+    except OSError:
+        return True
 
 
 def main():
@@ -95,12 +164,16 @@ def main():
     except KeyboardInterrupt:
         pass
     finally:
+        # Tools Pi started in their own sessions (for example detached analyzers) are not in its
+        # process group. Collect them while Pi is still their ancestor: closing the PTY hangs Pi up.
+        stragglers = related_processes(pid) - {pid} if status is None else set()
         os.close(master)
         if status is None:
             try:
                 os.killpg(pid, signal.SIGHUP)
             except ProcessLookupError:
                 pass
+            signal_processes(stragglers, signal.SIGHUP)
             deadline = time.monotonic() + 2
             while time.monotonic() < deadline:
                 child, child_status = os.waitpid(pid, os.WNOHANG)
@@ -114,6 +187,11 @@ def main():
                 except ProcessLookupError:
                     pass
                 _, status = os.waitpid(pid, 0)
+            signal_processes([straggler for straggler in stragglers if alive(straggler)], signal.SIGTERM)
+            deadline = time.monotonic() + 1
+            while time.monotonic() < deadline and any(alive(straggler) for straggler in stragglers):
+                time.sleep(0.02)
+            signal_processes([straggler for straggler in stragglers if alive(straggler)], signal.SIGKILL)
         tail = decoder.decode(b"", final=True)
         if tail:
             emit({"type": "output", "data": tail})

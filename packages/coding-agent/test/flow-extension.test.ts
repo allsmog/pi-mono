@@ -35,7 +35,7 @@ const graph: FlowGraph = {
 	warnings: [],
 };
 
-function harness(flag = false) {
+function harness(flag = false, options: { trusted?: boolean; confirm?: boolean } = {}) {
 	type Event = SessionStartEvent | SessionShutdownEvent;
 	const commands = new Map<string, Parameters<ExtensionAPI["registerCommand"]>[1]>();
 	const handlers = new Map<string, (event: Event, ctx: ExtensionContext) => Promise<void>>();
@@ -54,7 +54,8 @@ function harness(flag = false) {
 		cwd: "/fixture",
 		mode: "tui",
 		hasUI: true,
-		ui: { notify: vi.fn(), setStatus: vi.fn() },
+		isProjectTrusted: () => options.trusted ?? true,
+		ui: { notify: vi.fn(), setStatus: vi.fn(), confirm: vi.fn(async () => options.confirm ?? true) },
 	} as unknown as ExtensionCommandContext;
 	dataFlowExtension(api);
 	return { api, ctx, commands, handlers };
@@ -85,10 +86,11 @@ describe("built-in project flow extension", () => {
 		expect(showProjectFlow).not.toHaveBeenCalled();
 	});
 
-	test("/flow opens the native harness screen without starting a browser or HTTP server", async () => {
+	test("/flow opens saved results natively without a run, confirmation, browser, or HTTP server", async () => {
 		const { ctx, commands } = harness();
 		await commands.get("flow")?.handler("", ctx);
-		expect(showProjectFlow).toHaveBeenCalledWith(ctx, expect.any(AbortSignal), "codeboarding");
+		expect(showProjectFlow).toHaveBeenCalledWith(ctx, expect.any(AbortSignal), "saved", { runAuthorized: false });
+		expect(ctx.ui.confirm).not.toHaveBeenCalled();
 		expect(startFlowServer).not.toHaveBeenCalled();
 		expect(openFlowBrowser).not.toHaveBeenCalled();
 	});
@@ -104,23 +106,99 @@ describe("built-in project flow extension", () => {
 		expect(close).toHaveBeenCalledOnce();
 	});
 
-	test("--flow opens only an interactive TUI session, never RPC", async () => {
+	test("--flow opens saved results only in an interactive TUI session, never RPC", async () => {
 		const { ctx, handlers } = harness(true);
 		ctx.mode = "rpc";
 		await handlers.get("session_start")?.({ type: "session_start", reason: "startup" }, ctx);
+		await new Promise((resolve) => setTimeout(resolve, 5));
 		expect(showProjectFlow).not.toHaveBeenCalled();
 		ctx.mode = "tui";
 		await handlers.get("session_start")?.({ type: "session_start", reason: "startup" }, ctx);
-		expect(showProjectFlow).toHaveBeenCalledWith(ctx, expect.any(AbortSignal), "codeboarding");
+		await vi.waitFor(() =>
+			expect(showProjectFlow).toHaveBeenCalledWith(ctx, expect.any(AbortSignal), "saved", { runAuthorized: false }),
+		);
+		expect(ctx.ui.confirm).not.toHaveBeenCalled();
 		expect(startFlowServer).not.toHaveBeenCalled();
 		await handlers.get("session_shutdown")?.({ type: "session_shutdown", reason: "quit" }, ctx);
 	});
 
-	test.each(["static", "quick"] as const)("/flow %s selects that backend explicitly", async (mode) => {
+	test("--flow does not hold up session_start while the flow screen stays open", async () => {
+		const { ctx, handlers } = harness(true);
+		// The screen stays open until the user leaves it.
+		vi.mocked(showProjectFlow).mockImplementationOnce(
+			(_ctx, signal) =>
+				new Promise<void>((resolve) => {
+					signal?.addEventListener("abort", () => resolve(), { once: true });
+				}),
+		);
+		const startup = handlers.get("session_start")?.({ type: "session_start", reason: "startup" }, ctx);
+		let finished = false;
+		void startup?.then(() => {
+			finished = true;
+		});
+		await vi.waitFor(() => expect(showProjectFlow).toHaveBeenCalledOnce());
+		expect(finished).toBe(true);
+		await handlers.get("session_shutdown")?.({ type: "session_shutdown", reason: "quit" }, ctx);
+		expect(vi.mocked(showProjectFlow).mock.calls[0][1]?.aborted).toBe(true);
+	});
+
+	test("shutdown before the deferred --flow screen opens cancels it", async () => {
+		const { ctx, handlers } = harness(true);
+		await handlers.get("session_start")?.({ type: "session_start", reason: "startup" }, ctx);
+		await handlers.get("session_shutdown")?.({ type: "session_shutdown", reason: "quit" }, ctx);
+		await new Promise((resolve) => setTimeout(resolve, 5));
+		expect(showProjectFlow).not.toHaveBeenCalled();
+	});
+
+	test("/flow quick selects the quick scanner without confirmation", async () => {
 		const { ctx, commands } = harness();
-		await commands.get("flow")?.handler(mode, ctx);
-		expect(showProjectFlow).toHaveBeenCalledWith(ctx, expect.any(AbortSignal), mode);
+		await commands.get("flow")?.handler("quick", ctx);
+		expect(showProjectFlow).toHaveBeenCalledWith(ctx, expect.any(AbortSignal), "quick", { runAuthorized: false });
+		expect(ctx.ui.confirm).not.toHaveBeenCalled();
 		expect(startFlowServer).not.toHaveBeenCalled();
+	});
+
+	test.each([
+		["static", "static", "does not use a model provider"],
+		["full", "codeboarding", "sends source code to CodeBoarding's configured model provider"],
+	] as const)("/flow %s runs CodeBoarding only after explicit confirmation", async (subcommand, mode, provider) => {
+		const { ctx, commands } = harness();
+		await commands.get("flow")?.handler(subcommand, ctx);
+		expect(ctx.ui.confirm).toHaveBeenCalledOnce();
+		const [title, message] = vi.mocked(ctx.ui.confirm).mock.calls[0];
+		expect(title).toContain("CodeBoarding");
+		expect(message).toContain("build scripts");
+		expect(message).toContain(provider);
+		expect(showProjectFlow).toHaveBeenCalledWith(ctx, expect.any(AbortSignal), mode, { runAuthorized: true });
+	});
+
+	test.each(["static", "full"])("/flow %s refuses an untrusted project without asking", async (subcommand) => {
+		const { ctx, commands } = harness(false, { trusted: false });
+		await commands.get("flow")?.handler(subcommand, ctx);
+		expect(ctx.ui.confirm).not.toHaveBeenCalled();
+		expect(showProjectFlow).not.toHaveBeenCalled();
+		expect(ctx.ui.notify).toHaveBeenCalledWith(expect.stringContaining("not trusted"), "warning");
+	});
+
+	test.each(["static", "full"])("/flow %s does nothing when the user declines", async (subcommand) => {
+		const { ctx, commands } = harness(false, { confirm: false });
+		await commands.get("flow")?.handler(subcommand, ctx);
+		expect(ctx.ui.confirm).toHaveBeenCalledOnce();
+		expect(showProjectFlow).not.toHaveBeenCalled();
+		expect(ctx.ui.notify).toHaveBeenCalledWith("CodeBoarding was not started.", "info");
+	});
+
+	test.each([
+		["static", "rpc"],
+		["full", "print"],
+		["full", "json"],
+	] as const)("/flow %s refuses in non-interactive %s mode instead of running", async (subcommand, mode) => {
+		const { ctx, commands } = harness();
+		ctx.mode = mode;
+		await commands.get("flow")?.handler(subcommand, ctx);
+		expect(ctx.ui.confirm).not.toHaveBeenCalled();
+		expect(showProjectFlow).not.toHaveBeenCalled();
+		expect(ctx.ui.notify).toHaveBeenCalledWith(expect.stringContaining("was not started"), "warning");
 	});
 
 	test("switching the launch directory closes the old server before opening the new project", async () => {

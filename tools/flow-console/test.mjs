@@ -1,15 +1,20 @@
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { existsSync, readFileSync } from "node:fs";
+import { mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { request } from "node:http";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { stripVTControlCharacters } from "node:util";
 import test from "node:test";
 import headless from "@xterm/headless";
 import { WebSocket } from "ws";
-import { startConsole } from "./server.mjs";
+import { startConsole, trimReplay } from "./server.mjs";
+
+const consoleDirectory = dirname(fileURLToPath(import.meta.url));
 
 async function fixture(context, options = {}) {
   const stateDirectory = await mkdtemp(join(tmpdir(), "pi-console-test-"));
@@ -26,7 +31,11 @@ async function fixture(context, options = {}) {
   const setCookie = response.headers.get("set-cookie");
   assert.ok(setCookie?.includes("HttpOnly"), "The capability cookie must be HttpOnly");
   assert.ok(setCookie?.includes("SameSite=Strict"), "The capability cookie must be same-site");
+  assert.match(setCookie, /; Max-Age=\d+/, "The session cookie must expire");
   const cookie = setCookie.split(";")[0];
+  const token = instance.url.slice(instance.url.lastIndexOf("/") + 1);
+  assert.equal(cookie.split("=")[0], `pi_console_${new URL(instance.origin).port}`);
+  assert.ok(!cookie.includes(token), "The launch token must not double as the session cookie");
   const page = await fetch(instance.origin, { headers: { Cookie: cookie } });
   assert.equal(page.status, 200);
   const html = await page.text();
@@ -270,3 +279,107 @@ test("real Pi loads cached CodeBoarding in its native flow screen, executes !pwd
     interval.unref();
   }), 3500, "The Pi process survived its disconnected-session idle deadline");
 });
+
+test("the launch token is single-purpose and sessions expire", async (context) => {
+  const { instance, cookie, configuration } = await fixture(context, { sessionTtlMs: 600 });
+  const token = instance.url.slice(instance.url.lastIndexOf("/") + 1);
+  const name = cookie.split("=")[0];
+  const tokenAsCookie = await fetch(instance.origin, { headers: { Cookie: `${name}=${token}` } });
+  assert.equal(tokenAsCookie.status, 401);
+  assert.equal(await rejectedUpgrade(instance, { Cookie: `${name}=${token}`, Origin: instance.origin }), 403);
+  const connection = client(instance, cookie);
+  await connection.open();
+  await new Promise((resolve) => setTimeout(resolve, 700));
+  assert.equal((await fetch(instance.origin, { headers: { Cookie: cookie } })).status, 401);
+  assert.equal(await rejectedUpgrade(instance, { Cookie: cookie, Origin: instance.origin }), 403);
+  // An already-open socket cannot outlive its session either.
+  const closed = once(connection.socket, "close");
+  connection.hello(configuration.csrfToken);
+  const [code] = await deadline(closed, 2000, "Expired session was not closed");
+  assert.equal(code, 1008);
+  const renewed = await fetch(instance.url, { redirect: "manual" });
+  const renewedCookie = renewed.headers.get("set-cookie").split(";")[0];
+  assert.notEqual(renewedCookie, cookie, "Each token exchange issues a fresh session");
+  assert.equal((await fetch(instance.origin, { headers: { Cookie: renewedCookie } })).status, 200);
+});
+
+test("the launch URL is never written into Pi's state directory", async (context) => {
+  const outside = await mkdtemp(join(tmpdir(), "pi-console-url-"));
+  context.after(() => rm(outside, { recursive: true, force: true }));
+  const urlFile = join(outside, "console-url.txt");
+  const { instance } = await fixture(context, { urlFile });
+  assert.equal(readFileSync(urlFile, "utf8"), `${instance.url}\n`);
+  assert.equal((await stat(urlFile)).mode & 0o777, 0o600);
+  const stateDirectory = await mkdtemp(join(tmpdir(), "pi-console-state-"));
+  context.after(() => rm(stateDirectory, { recursive: true, force: true }));
+  const plain = await startConsole({ port: 0, stateDirectory });
+  await plain.close();
+  assert.deepEqual(await readdir(stateDirectory), [], "No URL file may appear in the agent directory");
+  await assert.rejects(
+    startConsole({ port: 0, stateDirectory, urlFile: join(stateDirectory, "console-url.txt") }),
+    /outside Pi's state directory/,
+  );
+  assert.equal(existsSync(join(stateDirectory, "console-url.txt")), false);
+});
+
+test("replay trimming never starts inside an escape sequence or surrogate pair", () => {
+  const escape = `${"x".repeat(10)}\u001b[38;2;10;20;30mcolored\u001b[0m${"y".repeat(20)}`;
+  const trimmed = trimReplay(escape, escape.length - 13);
+  assert.ok(trimmed.startsWith("\u001b[0m"), JSON.stringify(trimmed));
+  const surrogate = `ab${"😀".repeat(4)}`;
+  const cut = trimReplay(surrogate, surrogate.length - 3);
+  assert.equal(cut, "😀😀😀");
+  assert.ok(!/^[\uDC00-\uDFFF]/.test(cut));
+  const lines = `${"z".repeat(10)}partial line\nnext line`;
+  assert.equal(trimReplay(lines, 15), "next line");
+  assert.equal(trimReplay("short", 10), "short");
+});
+
+test("stopping the PTY bridge also stops processes Pi detached into their own session", { skip: process.platform === "win32" }, async (context) => {
+  const directory = await mkdtemp(join(tmpdir(), "pi-console-bridge-"));
+  context.after(() => rm(directory, { recursive: true, force: true }));
+  const record = join(directory, "detached.json");
+  // Stand-in for Pi: start a detached (setsid) tool like a CodeBoarding run, then keep running.
+  const pi = `
+const { spawn } = require("node:child_process");
+const tool = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { detached: true, stdio: "ignore" });
+require("node:fs").writeFileSync(${JSON.stringify(record)}, JSON.stringify({ tool: tool.pid }));
+setInterval(() => {}, 1000);
+`;
+  const bridge = spawn("python3", [join(consoleDirectory, "pty_bridge.py")], { stdio: ["pipe", "pipe", "pipe"] });
+  const messages = [];
+  bridge.stdout.setEncoding("utf8");
+  bridge.stdout.on("data", (chunk) => {
+    for (const line of chunk.split("\n")) if (line) messages.push(JSON.parse(line));
+  });
+  bridge.stdin.write(`${JSON.stringify({
+    command: process.execPath, args: [process.execPath, "-e", pi], cwd: directory, env: { PATH: process.env.PATH }, cols: 80, rows: 24,
+  })}\n`);
+  await poll(() => existsSync(record), 5000, "Pi stand-in did not start its tool");
+  const { tool } = JSON.parse(await readFile(record, "utf8"));
+  context.after(() => { if (running(tool)) process.kill(tool, "SIGKILL"); });
+  assert.ok(running(tool));
+  const exited = once(bridge, "close");
+  bridge.kill("SIGTERM");
+  await deadline(exited, 6000, "The bridge did not stop");
+  await poll(() => !running(tool), 3000, "The detached tool survived its Pi session");
+  assert.equal(messages.at(-1)?.state, "exited");
+});
+
+async function poll(predicate, timeout, message) {
+  const end = Date.now() + timeout;
+  while (!predicate()) {
+    if (Date.now() > end) throw new Error(message);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+}
+
+/** SIGKILLed processes can remain zombies when PID 1 does not reap them; that is not running code. */
+function running(pid) {
+  try { process.kill(pid, 0); } catch { return false; }
+  if (process.platform !== "linux") return true;
+  try {
+    const status = readFileSync(`/proc/${pid}/stat`, "utf8");
+    return status.slice(status.lastIndexOf(")") + 2).split(" ")[0] !== "Z";
+  } catch { return false; }
+}

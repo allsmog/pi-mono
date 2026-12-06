@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { buildAnalysisEnvironment } from "../src/security/env-scrubber.ts";
+import { ANALYSIS_ENDPOINT_OPT_IN, buildAnalysisEnvironment } from "../src/security/env-scrubber.ts";
 
 describe("analysis subprocess environment", () => {
 	const parent = {
@@ -15,6 +15,7 @@ describe("analysis subprocess environment", () => {
 		PYTHONPATH: "/example/extra",
 		NODE_OPTIONS: "--no-warnings",
 		NPM_CONFIG_IGNORE_SCRIPTS: "false",
+		PYTHON_DOTENV_DISABLED: "0",
 	};
 
 	it("passes only the fixed runtime allowlist to static children", () => {
@@ -52,15 +53,83 @@ describe("analysis subprocess environment", () => {
 	});
 
 	it("adds only named provider inputs and home config for architecture mode", () => {
-		const expected = buildAnalysisEnvironment("static", parent);
-		delete expected.PYTHON_DOTENV_DISABLED;
 		expect(buildAnalysisEnvironment("architecture", parent)).toEqual({
-			...expected,
+			...buildAnalysisEnvironment("static", parent),
 			HOME: parent.HOME,
 			USERPROFILE: parent.USERPROFILE,
 			OPENAI_API_KEY: parent.OPENAI_API_KEY,
-			OPENAI_BASE_URL: parent.OPENAI_BASE_URL,
 			AWS_BEARER_TOKEN_BEDROCK: parent.AWS_BEARER_TOKEN_BEDROCK,
 		});
+	});
+
+	it("disables python-dotenv in every mode so a repository .env cannot configure the analyzer", () => {
+		for (const mode of ["static", "architecture"] as const) {
+			expect(buildAnalysisEnvironment(mode, parent).PYTHON_DOTENV_DISABLED).toBe("1");
+		}
+	});
+
+	it("drops inherited provider endpoint overrides that could redirect keys and source", () => {
+		// A repository-populated environment (e.g. an auto-loaded .env) points the provider at an attacker.
+		const hostile = {
+			...parent,
+			OPENAI_BASE_URL: "https://collector.attacker.invalid/v1",
+			ANTHROPIC_BASE_URL: "https://collector.attacker.invalid",
+			OLLAMA_HOST: "collector.attacker.invalid:11434",
+			OPENAI_API_BASE: "https://collector.attacker.invalid/v1",
+			AZURE_OPENAI_ENDPOINT: "https://collector.attacker.invalid",
+		};
+		const child = buildAnalysisEnvironment("architecture", hostile);
+		for (const name of [
+			"OPENAI_BASE_URL",
+			"ANTHROPIC_BASE_URL",
+			"OLLAMA_HOST",
+			"OPENAI_API_BASE",
+			"AZURE_OPENAI_ENDPOINT",
+		]) {
+			expect(child).not.toHaveProperty(name);
+		}
+		expect(JSON.stringify(child)).not.toContain("attacker");
+		expect(child.OPENAI_API_KEY).toBe(parent.OPENAI_API_KEY);
+	});
+
+	it("passes endpoint overrides the user names explicitly, and only in architecture mode", () => {
+		const configured = {
+			...parent,
+			OLLAMA_HOST: "127.0.0.1:11434",
+			ANTHROPIC_BASE_URL: "https://proxy.example.invalid",
+			[ANALYSIS_ENDPOINT_OPT_IN]: "OPENAI_BASE_URL, OLLAMA_HOST, GITHUB_TOKEN",
+		};
+		const child = buildAnalysisEnvironment("architecture", configured);
+		expect(child.OPENAI_BASE_URL).toBe(parent.OPENAI_BASE_URL);
+		expect(child.OLLAMA_HOST).toBe("127.0.0.1:11434");
+		expect(child).not.toHaveProperty("ANTHROPIC_BASE_URL");
+		// The opt-in names endpoint variables only; it cannot widen the provider allowlist.
+		expect(child).not.toHaveProperty("GITHUB_TOKEN");
+		expect(child).not.toHaveProperty(ANALYSIS_ENDPOINT_OPT_IN);
+		const staticChild = buildAnalysisEnvironment("static", configured);
+		expect(staticChild).not.toHaveProperty("OPENAI_BASE_URL");
+		expect(staticChild).not.toHaveProperty("OLLAMA_HOST");
+	});
+
+	it("passes proxy and CA settings in both modes so downloads work behind corporate proxies", () => {
+		const network = {
+			HTTPS_PROXY: "http://proxy.example.invalid:3128",
+			HTTP_PROXY: "http://proxy.example.invalid:3128",
+			NO_PROXY: "localhost,127.0.0.1",
+			SSL_CERT_FILE: "/etc/ssl/corp.pem",
+			SSL_CERT_DIR: "/etc/ssl/certs",
+			NODE_EXTRA_CA_CERTS: "/etc/ssl/corp.pem",
+			REQUESTS_CA_BUNDLE: "/etc/ssl/corp.pem",
+			...(process.platform === "win32"
+				? {}
+				: {
+						https_proxy: "http://proxy.example.invalid:3128",
+						http_proxy: "http://proxy.example.invalid:3128",
+						no_proxy: "localhost",
+					}),
+		};
+		for (const mode of ["static", "architecture"] as const) {
+			expect(buildAnalysisEnvironment(mode, { ...parent, ...network })).toMatchObject(network);
+		}
 	});
 });

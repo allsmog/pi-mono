@@ -28,11 +28,12 @@ interface FlowScreenOptions {
 type FlowTab = "components" | "connections" | "actions";
 const TABS: FlowTab[] = ["components", "connections", "actions"];
 
-type AnalysisMode = "codeboarding" | "static" | "quick";
+/** `saved` opens existing results or the quick scanner; `static` and `codeboarding` run CodeBoarding. */
+export type FlowScreenMode = "saved" | "codeboarding" | "static" | "quick";
 
 interface FlowViewOptions {
 	project: string;
-	mode: AnalysisMode;
+	mode: FlowScreenMode;
 	theme: FlowScreenOptions["theme"];
 	keybindings: KeybindingsManager;
 	getRows(): number;
@@ -42,13 +43,18 @@ interface FlowViewOptions {
 	onDispose?(): void;
 }
 
-/** Run the selected analyzer and explore its graph inside the native Pi terminal. */
+/**
+ * Run the selected analyzer and explore its graph inside the native Pi terminal. CodeBoarding modes start
+ * language servers, so callers must obtain project trust and user confirmation and pass `runAuthorized`.
+ */
 export async function showProjectFlow(
 	ctx: ExtensionContext,
 	signal?: AbortSignal,
-	mode: AnalysisMode = "codeboarding",
+	mode: FlowScreenMode = "saved",
+	options: { runAuthorized?: boolean } = {},
 ): Promise<void> {
 	if (signal?.aborted) return;
+	const runs = mode === "static" || mode === "codeboarding";
 	await ctx.ui.custom<void>(
 		(tui, theme, keybindings, done) => {
 			const close = () => view.close();
@@ -60,7 +66,15 @@ export async function showProjectFlow(
 				getRows: () => tui.terminal.rows,
 				requestRender: () => tui.requestRender(),
 				done: () => done(undefined),
-				analyze: (options) => analyzeProjectFlow(ctx.cwd, { ...options, mode }),
+				analyze: (analysis) =>
+					analyzeProjectFlow(ctx.cwd, {
+						...analysis,
+						mode,
+						// An authorized run always produces fresh output; saved results are what plain /flow shows.
+						refresh: analysis.refresh || runs,
+						allowRun: runs && options.runAuthorized === true,
+						projectTrusted: ctx.isProjectTrusted(),
+					}),
 				onDispose: () => signal?.removeEventListener("abort", close),
 			});
 			signal?.addEventListener("abort", close, { once: true });
@@ -142,13 +156,24 @@ export class ProjectFlowView implements Component {
 		const { theme, keybindings } = this.options;
 		const w = Math.max(1, width);
 		if (w < 8) return [truncateToWidth("Pi flow", w)];
-		const rows = Math.max(12, this.options.getRows());
+		// Never draw past the bottom of a short terminal.
+		const rows = Math.max(1, this.options.getRows());
+		if (rows < 5) {
+			return [
+				`Pi flow · ${this.failed ? "analysis could not complete" : "analyzing…"}`,
+				`${keybindings.getKeys("tui.select.cancel").join("/")} returns to Pi`,
+			]
+				.slice(0, rows)
+				.map((line) => truncateToWidth(line, w));
+		}
 		const inside = w - 2;
 		const row = (value: string) =>
 			theme.fg("borderMuted", "│") + fillLine(value, inside) + theme.fg("borderMuted", "│");
 		const body = [
 			row(` ${theme.fg("accent", theme.bold("π  PROJECT FLOW"))}`),
-			row(` ${this.options.mode === "quick" ? "Quick source scan" : "CodeBoarding analysis"}`),
+			row(
+				` ${this.options.mode === "quick" ? "Quick source scan" : this.options.mode === "saved" ? "Saved analysis" : "CodeBoarding analysis"}`,
+			),
 			row(` ${safe(this.options.project)}`),
 			row(""),
 			row(
@@ -205,10 +230,13 @@ export class ProjectFlowScreen implements Component {
 	private disposed = false;
 	private message = "Select a component to inspect its inputs and outputs.";
 	private detailCache: { key: string; lines: string[] } | undefined;
+	private nodeById = new Map<string, FlowNode>();
+	private parentIds = new Set<string>();
 
 	constructor(options: FlowScreenOptions) {
 		this.options = options;
 		this.graph = options.graph;
+		this.indexGraph();
 		this.nodes = orderNodes(options.graph.nodes.filter((node) => !node.parentId));
 	}
 
@@ -244,11 +272,16 @@ export class ProjectFlowScreen implements Component {
 	render(width: number): string[] {
 		const { theme, keybindings } = this.options;
 		const w = Math.max(1, width);
-		const rows = Math.max(12, this.options.getRows());
-		if (w < 45) {
-			return ["Pi · Project flow", "Widen the terminal to at least 45 columns.", "Escape returns to Pi."].map(
-				(line) => truncateToWidth(line, w),
-			);
+		// The layout needs 9 rows of chrome plus one content row; never draw past the terminal's bottom.
+		const rows = Math.max(1, this.options.getRows());
+		if (w < 45 || rows < 10) {
+			return [
+				"Pi · Project flow",
+				w < 45 ? "Widen the terminal to at least 45 columns." : "Enlarge the terminal to at least 10 rows.",
+				"Escape returns to Pi.",
+			]
+				.slice(0, rows)
+				.map((line) => truncateToWidth(line, w));
 		}
 		const inside = w - 2;
 		const sidebarWidth = Math.min(30, Math.max(16, Math.floor(inside * 0.27)));
@@ -346,7 +379,7 @@ export class ProjectFlowScreen implements Component {
 				this.scopeId ? `↰ ${this.label(this.scopeId)}` : "◈ Project overview",
 				...this.nodes.map(
 					(node) =>
-						`${this.graph.nodes.some((child) => child.parentId === node.id) ? "▸" : node.boundary === "project" ? "●" : "◇"} ${safe(node.label)}`,
+						`${this.parentIds.has(node.id) ? "▸" : node.boundary === "project" ? "●" : "◇"} ${safe(node.label)}`,
 				),
 			];
 		}
@@ -359,7 +392,13 @@ export class ProjectFlowScreen implements Component {
 	}
 
 	private label(id: string): string {
-		return safe(this.graph.nodes.find((node) => node.id === id)?.label ?? id);
+		return safe(this.nodeById.get(id)?.label ?? id);
+	}
+
+	/** Node lookups run for every rendered row; keep them constant-time for large analyses. */
+	private indexGraph(): void {
+		this.nodeById = new Map(this.graph.nodes.map((node) => [node.id, node]));
+		this.parentIds = new Set(this.graph.nodes.flatMap((node) => (node.parentId ? [node.parentId] : [])));
 	}
 
 	private activate(): void {
@@ -373,12 +412,12 @@ export class ProjectFlowScreen implements Component {
 		} else if (this.tab === "components") {
 			const node = this.nodes[this.selected.components - 1];
 			if (this.selected.components === 0 && this.scopeId) {
-				this.scopeId = this.graph.nodes.find((item) => item.id === this.scopeId)?.parentId;
+				this.scopeId = this.nodeById.get(this.scopeId)?.parentId;
 				this.nodes = orderNodes(this.graph.nodes.filter((item) => item.parentId === this.scopeId));
 				this.resetViewport();
 				return;
 			}
-			if (node && this.graph.nodes.some((child) => child.parentId === node.id)) {
+			if (node && this.parentIds.has(node.id)) {
 				this.scopeId = node.id;
 				this.nodes = orderNodes(this.graph.nodes.filter((child) => child.parentId === node.id));
 				this.selected.components = 0;
@@ -620,7 +659,8 @@ export class ProjectFlowScreen implements Component {
 			if (this.disposed) return;
 			const previous = this.nodes[this.selected.components - 1]?.id;
 			this.graph = graph;
-			if (this.scopeId && !graph.nodes.some((node) => node.id === this.scopeId)) this.scopeId = undefined;
+			this.indexGraph();
+			if (this.scopeId && !this.nodeById.has(this.scopeId)) this.scopeId = undefined;
 			this.nodes = orderNodes(graph.nodes.filter((node) => node.parentId === this.scopeId));
 			this.selected.components = previous
 				? Math.max(0, this.nodes.findIndex((node) => node.id === previous) + 1)

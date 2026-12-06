@@ -1,7 +1,8 @@
-/** Select a project flow analyzer; only the CodeBoarding modes launch its Python runtime. */
+/** Select a project flow analyzer; only explicitly authorized CodeBoarding runs launch its Python runtime. */
 import { createHash, randomUUID } from "node:crypto";
 import { constants } from "node:fs";
 import { access, lstat, mkdir, mkdtemp, open, realpath, rename, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { buildAnalysisEnvironment } from "@earendil-works/pi-threat-model";
 import { getAgentDir, getPackageDir } from "../config.ts";
@@ -11,15 +12,29 @@ import { analyzeProject } from "./analyzer.ts";
 import { loadCodeboardingAnalysis } from "./codeboarding.ts";
 import type { FlowGraph } from "./types.ts";
 
-export type FlowAnalysisMode = "codeboarding" | "static" | "quick" | "predigest";
+/**
+ * `saved` opens previously generated results (or the quick scanner) and never starts CodeBoarding.
+ * `static` and `codeboarding` start language servers, and `codeboarding` also sends source to a model provider.
+ */
+export type FlowAnalysisMode = "saved" | "codeboarding" | "static" | "quick" | "predigest";
 
 export interface ProjectAnalysisOptions {
 	signal?: AbortSignal;
 	onProgress?: (message: string) => void;
 	refresh?: boolean;
 	mode?: FlowAnalysisMode;
+	/** Whether a repository-committed `.codeboarding/analysis.json` may be loaded. Defaults to false. */
+	projectTrusted?: boolean;
+	/**
+	 * Permit starting CodeBoarding. Its language servers can execute project build scripts, so callers must
+	 * establish project trust and explicit user confirmation first. Defaults to false.
+	 */
+	allowRun?: boolean;
+	/** Overall CodeBoarding run limit. Defaults to PI_CODEBOARDING_TIMEOUT_MS, else 30 minutes. */
+	timeoutMs?: number;
 }
 
+const DEFAULT_TIMEOUT_MS = 30 * 60 * 1000;
 const SECRET_ENV_NAME = /(?:key|token|password|passwd|secret|auth|cred|bearer|cookie|url|dsn|proxy)/i;
 const URL_ENV_NAME = /(?:url|dsn|proxy)/i;
 const SENSITIVE_QUERY_PARAM = /(?:token|key|secret|password|passwd|auth|sig|signature|credential)/i;
@@ -30,53 +45,65 @@ const PROVIDER_SECRET_TOKEN =
 const PRIVATE_KEY_BLOCK =
 	/-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY(?: BLOCK)?-----[\s\S]*?(?:-----END (?:[A-Z0-9 ]+ )?PRIVATE KEY(?: BLOCK)?-----|$)/gi;
 
-/** Analyze locally or load/run CodeBoarding, according to the host-selected mode. */
+/** Analyze locally, open saved results, or run CodeBoarding when the caller has authorized it. */
 export async function analyzeProjectFlow(root: string, options: ProjectAnalysisOptions = {}): Promise<FlowGraph> {
 	options.signal?.throwIfAborted();
 	const directory = await realpath(resolve(root));
 	if (!(await lstat(directory)).isDirectory()) throw new Error("Project flow requires a directory.");
-	const mode = options.mode ?? "codeboarding";
-	if (mode === "quick" || mode === "predigest") {
-		options.onProgress?.(
-			mode === "predigest"
-				? "Collecting local static architecture hints…"
-				: "Running the optional quick I/O scanner…",
-		);
-		const graph = await analyzeProject(directory, { mode, signal: options.signal });
-		options.signal?.throwIfAborted();
-		return graph;
-	}
+	const mode = options.mode ?? "saved";
+	if (mode === "quick" || mode === "predigest") return quickScan(directory, mode, options);
 
 	const projectKey = createHash("sha256").update(directory).digest("hex").slice(0, 24);
-	const cache = join(getAgentDir(), "cache", "project-flow", projectKey, mode);
+	const cacheFor = (cacheMode: "codeboarding" | "static") =>
+		join(getAgentDir(), "cache", "project-flow", projectKey, cacheMode);
+	const skippedWarnings: string[] = [];
+	const committed: SavedCandidate = { path: join(directory, ".codeboarding", "analysis.json"), mode: "architecture" };
+	if (mode === "saved") {
+		// Opening saved results must never start language servers or contact a model provider.
+		const graph = await loadSavedAnalysis(
+			directory,
+			[
+				{ path: join(cacheFor("codeboarding"), "analysis.json"), mode: "architecture" },
+				{ path: join(cacheFor("static"), "analysis.json"), mode: "static" },
+				committed,
+			],
+			options,
+			skippedWarnings,
+		);
+		if (graph) {
+			graph.warnings.push("Loaded a saved CodeBoarding analysis. /flow static or /flow full regenerates it.");
+			graph.warnings.push(...skippedWarnings);
+			return graph;
+		}
+		const scan = await quickScan(directory, "quick", options);
+		scan.warnings.push(
+			"No saved CodeBoarding analysis was found, so this is the quick source scan. " +
+				"/flow static or /flow full runs CodeBoarding after confirmation.",
+			...skippedWarnings,
+		);
+		return scan;
+	}
+
+	const cache = cacheFor(mode);
 	const saved = join(cache, "analysis.json");
 	const importOptions = { mode: mode === "static" ? ("static" as const) : ("architecture" as const) };
-	const skippedWarnings: string[] = [];
 	if (!options.refresh) {
-		const candidates = mode === "static" ? [saved] : [saved, join(directory, ".codeboarding", "analysis.json")];
-		for (const candidate of candidates) {
-			if (
-				!(await isRegularFile(candidate, () => {
-					skippedWarnings.push("Skipped a saved CodeBoarding analysis because it is not a regular file.");
-				}))
-			)
-				continue;
-			if (candidate !== saved) {
-				const actual = await realpath(candidate);
-				const path = relative(directory, actual);
-				if (path === ".." || path.startsWith(`..${sep}`) || isAbsolute(path)) {
-					throw new Error("The project's saved CodeBoarding analysis must remain inside the project directory.");
-				}
-			}
-			options.onProgress?.("Loading saved CodeBoarding analysis…");
-			const graph = await loadCodeboardingAnalysis(directory, candidate, importOptions);
-			options.signal?.throwIfAborted();
+		const candidates: SavedCandidate[] = [{ path: saved, mode: importOptions.mode }];
+		if (mode !== "static") candidates.push(committed);
+		const graph = await loadSavedAnalysis(directory, candidates, options, skippedWarnings);
+		if (graph) {
 			graph.warnings.push("Loaded a saved CodeBoarding analysis. Use Actions → Rescan after changing source files.");
-			if (skippedWarnings.length) graph.warnings.push(...skippedWarnings);
+			graph.warnings.push(...skippedWarnings);
 			return graph;
 		}
 	}
 
+	if (!options.allowRun) {
+		throw new Error(
+			"CodeBoarding was not started. Its language servers can execute project build scripts, so a run " +
+				"requires a trusted project and confirmation: use /flow static or /flow full in an interactive Pi terminal.",
+		);
+	}
 	const installation = join(getAgentDir(), "codeboarding");
 	const python =
 		process.env.PI_CODEBOARDING_PYTHON ||
@@ -106,6 +133,8 @@ export async function analyzeProjectFlow(root: string, options: ProjectAnalysisO
 	const output = await mkdtemp(join(privateCache, "run-"));
 	const temporary = join(privateCache, `analysis-${randomUUID()}.json`);
 	const finalSaved = join(privateCache, "analysis.json");
+	// A killed run cannot clean up after itself; its temporary files live here and are removed below.
+	const scratch = await mkdtemp(join(tmpdir(), "pi-codeboarding-"));
 	try {
 		// Isolated Python prevents similarly named modules in the inspected repo from shadowing upstream.
 		const args =
@@ -121,7 +150,10 @@ export async function analyzeProjectFlow(root: string, options: ProjectAnalysisO
 				: "Running CodeBoarding's full architecture analysis…",
 		);
 		const env = await codeboardingEnvironment(mode);
-		await runCodeboarding(python, args, directory, env, options);
+		env.TMPDIR = scratch;
+		env.TEMP = scratch;
+		env.TMP = scratch;
+		await runCodeboarding(python, args, directory, env, { ...options, timeoutMs: resolveTimeout(options.timeoutMs) });
 		options.signal?.throwIfAborted();
 		const generated = join(output, "analysis.json");
 		const graph = await loadCodeboardingAnalysis(directory, generated, importOptions);
@@ -134,7 +166,69 @@ export async function analyzeProjectFlow(root: string, options: ProjectAnalysisO
 	} finally {
 		await rm(temporary, { force: true });
 		await rm(output, { recursive: true, force: true });
+		await rm(scratch, { recursive: true, force: true });
 	}
+}
+
+interface SavedCandidate {
+	path: string;
+	mode: "architecture" | "static";
+}
+
+async function quickScan(
+	directory: string,
+	mode: "quick" | "predigest",
+	options: ProjectAnalysisOptions,
+): Promise<FlowGraph> {
+	options.onProgress?.(
+		mode === "predigest" ? "Collecting local static architecture hints…" : "Running the optional quick I/O scanner…",
+	);
+	const graph = await analyzeProject(directory, { mode, signal: options.signal });
+	options.signal?.throwIfAborted();
+	return graph;
+}
+
+/** Load the first saved analysis; the repository's committed artifact is used only for trusted projects. */
+async function loadSavedAnalysis(
+	directory: string,
+	candidates: SavedCandidate[],
+	options: ProjectAnalysisOptions,
+	warnings: string[],
+): Promise<FlowGraph | undefined> {
+	const committed = join(directory, ".codeboarding", "analysis.json");
+	for (const candidate of candidates) {
+		const projectFile = candidate.path === committed;
+		if (
+			!(await isRegularFile(candidate.path, () => {
+				warnings.push("Skipped a saved CodeBoarding analysis because it is not a regular file.");
+			}))
+		)
+			continue;
+		if (projectFile) {
+			if (!options.projectTrusted) {
+				warnings.push(
+					"Ignored the project's .codeboarding/analysis.json because this project is not trusted. Use /trust to allow it.",
+				);
+				continue;
+			}
+			const actual = await realpath(candidate.path);
+			const path = relative(directory, actual);
+			if (path === ".." || path.startsWith(`..${sep}`) || isAbsolute(path)) {
+				throw new Error("The project's saved CodeBoarding analysis must remain inside the project directory.");
+			}
+		}
+		options.onProgress?.("Loading saved CodeBoarding analysis…");
+		const graph = await loadCodeboardingAnalysis(directory, candidate.path, { mode: candidate.mode });
+		options.signal?.throwIfAborted();
+		return graph;
+	}
+	return undefined;
+}
+
+function resolveTimeout(explicit: number | undefined): number {
+	if (explicit !== undefined) return explicit;
+	const configured = Number(process.env.PI_CODEBOARDING_TIMEOUT_MS);
+	return Number.isFinite(configured) && configured > 0 ? configured : DEFAULT_TIMEOUT_MS;
 }
 
 async function ensurePrivateDirectory(target: string, errorMessage: string): Promise<string> {
@@ -285,9 +379,10 @@ async function runCodeboarding(
 	args: string[],
 	cwd: string,
 	env: NodeJS.ProcessEnv,
-	options: ProjectAnalysisOptions,
+	options: ProjectAnalysisOptions & { timeoutMs: number },
 ): Promise<void> {
 	options.signal?.throwIfAborted();
+	// Detached children lead their own process group, so cancellation reaches language servers too.
 	const child = spawnProcess(python, args, {
 		cwd,
 		detached: process.platform !== "win32",
@@ -322,11 +417,23 @@ async function runCodeboarding(
 	const abort = (): void => {
 		if (child.pid) killProcessTree(child.pid);
 	};
+	let timedOut = false;
+	// Some language servers wait forever for workspace readiness; bound the whole run.
+	const timer = setTimeout(() => {
+		timedOut = true;
+		abort();
+	}, options.timeoutMs);
 	options.signal?.addEventListener("abort", abort, { once: true });
 	if (options.signal?.aborted) abort();
 	try {
 		const status = await waitForChildProcess(child);
 		options.signal?.throwIfAborted();
+		if (timedOut) {
+			throw new Error(
+				`CodeBoarding did not finish within ${formatDuration(options.timeoutMs)} and was stopped. ` +
+					"Set PI_CODEBOARDING_TIMEOUT_MS (milliseconds) to change the limit.",
+			);
+		}
 		if (status !== 0) {
 			let tail = `${tails.stdout}\n${tails.stderr}`
 				.replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, "")
@@ -348,7 +455,13 @@ async function runCodeboarding(
 			throw new Error(`CodeBoarding exited ${status ?? "after a signal"}. ${tail.trim().slice(-1800)}`);
 		}
 	} finally {
+		clearTimeout(timer);
 		options.signal?.removeEventListener("abort", abort);
 		if (child.pid) untrackDetachedChildPid(child.pid);
 	}
+}
+
+function formatDuration(milliseconds: number): string {
+	if (milliseconds >= 60_000 && milliseconds % 60_000 === 0) return `${milliseconds / 60_000} minute(s)`;
+	return milliseconds >= 1000 ? `${Math.round(milliseconds / 1000)} second(s)` : `${milliseconds} ms`;
 }
