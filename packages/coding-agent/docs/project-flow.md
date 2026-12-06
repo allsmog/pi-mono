@@ -2,7 +2,7 @@
 
 Pi has two project-flow views:
 
-- A native terminal screen (`/flow`, `/flow static`) that runs the [CodeBoarding](https://github.com/CodeBoarding/CodeBoarding) engine and displays its component hierarchy, architectural relationships, calls, and source references.
+- A native terminal screen (`/flow`, `/flow static`, `/flow full`) that runs the [CodeBoarding](https://github.com/CodeBoarding/CodeBoarding) engine and displays its component hierarchy, architectural relationships, calls, and source references.
 - A lightweight built-in scanner (`pi flow`, `/flow quick`, `/flow web`) that needs no model, Python, or external engine. See [Quick scanner and browser view](#quick-scanner-and-browser-view).
 
 The project is the directory where you launch Pi.
@@ -32,15 +32,20 @@ Then enter one of these commands inside Pi:
 
 | Command | Analysis |
 | --- | --- |
-| `/flow` | CodeBoarding's full architecture analysis, or a saved CodeBoarding result. Fresh analysis requires a configured model provider. |
-| `/flow static` | CodeBoarding's source analysis, language servers, and deterministic clustering. No model or API key is required. |
+| `/flow` | The saved result: the last private CodeBoarding analysis, a repository-committed `.codeboarding/analysis.json` (trusted projects only), or else the quick scanner. Never starts a run. |
+| `/flow static` | Runs CodeBoarding's source analysis, language servers, and deterministic clustering. No model or API key is required. |
+| `/flow full` | Runs CodeBoarding's full architecture analysis. Sends source to the configured model provider. |
 | `/flow quick` | The built-in I/O-pattern scanner described below. No model, API key, or CodeBoarding install is required. |
+
+`/flow static` and `/flow full` start analysis tools in the project, so they require a trusted project and ask for confirmation first. Language servers may run the project's build scripts (for example Gradle under jdtls, Rust build scripts and proc macros, or `go list`), and `/flow full` sends source to the model provider. In print, JSON, and RPC sessions they refuse to run. Runs stop after `PI_CODEBOARDING_TIMEOUT_MS` (default 30 minutes).
+
+The analysis process gets a scrubbed environment: python-dotenv is disabled, proxy and CA variables pass through, and inherited endpoint overrides such as `*_BASE_URL`, `*_API_BASE`, `*_ENDPOINT`, and `*_HOST` are dropped unless their names are listed in `PI_CODEBOARDING_ENDPOINTS` (comma-separated).
 
 `/flow static` is the quickest way to verify the installation without model credentials. The first run may download upstream tools and the language servers required by the project. The screen shows progress while analysis runs; Escape cancels and returns to Pi. Failures remain visible, and Enter retries.
 
 For full architecture analysis, configure a provider using CodeBoarding's own `~/.codeboarding/config.toml` or supported environment variables. Follow the [upstream configuration documentation](https://github.com/CodeBoarding/CodeBoarding/tree/b5341f2e2af2dd951a5bbe87cccee4c48eaf8bf8). Pi's own agent login is separate from CodeBoarding's model configuration. The full mode uses your chosen provider to analyze source and may incur model costs.
 
-Once configured, start directly in the default architecture screen with:
+To open the saved result at startup, without starting a run:
 
 ```bash
 cd /path/to/your/repository
