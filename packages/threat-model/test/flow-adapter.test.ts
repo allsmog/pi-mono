@@ -245,4 +245,36 @@ describe("adaptFlowGraph", () => {
 		graph.edges[0].target = "unknown";
 		expect(() => adaptFlowGraph(graph)).toThrow("unknown endpoint");
 	});
+
+	it("records source hashes for graph anchors from host hashes or hashed manifests", () => {
+		const graph = ordersGraph();
+		const manifestHash = "a".repeat(64);
+		const hostHash = "b".repeat(64);
+		const manifests = manifestInventory();
+		manifests.evidence[0].provenance = {
+			kind: "source",
+			file: "services/orders/package.json",
+			line: 1,
+			sha256: manifestHash,
+		};
+		graph.nodes[0].references = [{ file: "services/orders/package.json", line: 1, text: "", kind: "reference" }];
+		const anchored = graph.edges.flatMap(({ evidence }) => evidence).find(({ file }) => file !== "../outside")!;
+		const sourceHashes = new Map([
+			[anchored.file, hostHash],
+			["services/orders/ignored.ts", "not-a-digest"],
+		]);
+		const hashes = (model: ReturnType<typeof adaptFlowGraph>) =>
+			Object.fromEntries(
+				model.evidence.flatMap(({ id, provenance }) =>
+					id.startsWith("evidence:graph-source:") && provenance.kind === "source"
+						? [[provenance.file, provenance.sha256]]
+						: [],
+				),
+			);
+		expect(hashes(adaptFlowGraph(graph, manifests, { sourceHashes }))).toEqual({
+			"services/orders/package.json": manifestHash,
+			[anchored.file]: hostHash,
+		});
+		expect(Object.values(hashes(adaptFlowGraph(graph)))).toEqual([undefined, undefined]);
+	});
 });

@@ -34,15 +34,51 @@ const hiddenSensitiveNames = new Set([
 	".codex",
 	".pi",
 ]);
-const sensitiveName =
-	/^(?:\.env(?:[._-]|$)|env\.(?:json|toml|ya?ml|ini|conf|properties|txt)|\.?secrets?(?:[._-]|$)|\.?credentials?(?:[._-]|$)|id_(?:rsa|dsa|ecdsa|ed25519)(?:[._-]|$))|\.(?:pem|key|p12|pfx|jks|keystore)$/i;
+// Secret-bearing names that stay excluded even when they look like source code.
+const sensitiveName = new RegExp(
+	[
+		/^\.env(?:[._-]|$)/,
+		/^env\.(?:json|toml|ya?ml|ini|conf|properties|txt)/,
+		/^id_(?:rsa|dsa|ecdsa|ed25519)(?:[._-]|$)/,
+		/\.(?:pem|key|p12|pfx|jks|keystore|ppk|p8|tfstate|tfvars)$/,
+		/\.tfstate\.backup$/,
+		/\.tfvars\.json$/,
+		/^\.(?:git-credentials|pgpass|htpasswd|vault-token|dockercfg|boto|s3cfg|yarnrc\.yml)$/,
+		/^application_default_credentials\.json$/,
+		/^service[-_]?account.*\.json$/,
+		/^kubeconfig(?:[._-]|$)|\.kubeconfig$/,
+		/^\.?[a-z0-9_]*_history$|^\.(?:history|histfile)$/,
+	]
+		.map(({ source }) => source)
+		.join("|"),
+	"i",
+);
+// Words that usually mark credential stores, but also name ordinary code such as `credential-provider.ts`.
+const sensitiveWord = /^\.?(?:secrets?|credentials?)(?:[._-]|$)/i;
+const sourceCodeExtension =
+	/\.(?:[cm]?[jt]sx?|py|go|rs|java|kts?|scala|groovy|rb|php|cs|fs|vb|swift|m|mm|c|cc|cpp|cxx|h|hh|hpp|hxx|dart|lua|ex|exs|erl|hs|ml|clj|vue|svelte|zig)$/i;
 const sensitiveFilename = /^env$/i;
 const windowsDevice = /^(?:con|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³])(?:\.|$)/i;
 
-/** Lexical filter for portable, relative source names. It does not authorize opening a path. */
+/**
+ * Lexical filter for portable, relative source names. It does not authorize opening a path.
+ * Secret/credential words alone do not exclude source-code files or directories on their path.
+ */
 export function isWorkspaceSourcePath(file: string): boolean {
-	if (!file || file.length > 1024 || /[\\:<>"|?*\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(file)) return false;
-	return file
+	return checkWorkspacePath(file, sourceCodeExtension.test(file.slice(file.lastIndexOf("/") + 1)));
+}
+
+/**
+ * Lexical filter for a directory that may hold source files. Secret/credential words are allowed here
+ * because each file below is checked with {@link isWorkspaceSourcePath}.
+ */
+export function isWorkspaceSourceDirectory(directory: string): boolean {
+	return checkWorkspacePath(directory, true, true);
+}
+
+function checkWorkspacePath(path: string, allowSensitiveWords: boolean, directory = false): boolean {
+	if (!path || path.length > 1024 || /[\\:<>"|?*\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(path)) return false;
+	return path
 		.split("/")
 		.every(
 			(part, index, parts) =>
@@ -53,7 +89,8 @@ export function isWorkspaceSourcePath(file: string): boolean {
 				!part.endsWith(".") &&
 				!hiddenSensitiveNames.has(part.toLowerCase()) &&
 				!sensitiveName.test(part) &&
-				!(index === parts.length - 1 && sensitiveFilename.test(part)) &&
+				!(sensitiveWord.test(part) && (part.startsWith(".") || !allowSensitiveWords)) &&
+				!(!directory && index === parts.length - 1 && sensitiveFilename.test(part)) &&
 				!windowsDevice.test(part),
 		);
 }

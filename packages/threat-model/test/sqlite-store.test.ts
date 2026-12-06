@@ -20,6 +20,7 @@ import {
 	updateWorkspaceSqliteHeader,
 	workspacePayloadBodyMetrics,
 	workspacePayloadDigest,
+	workspaceSqliteBuiltin,
 } from "../src/workspace/sqlite-store.ts";
 
 const date = "2026-01-02T00:00:00.000Z";
@@ -388,6 +389,32 @@ describe.skipIf(!Sqlite)("SQLite workspace storage", () => {
 		}
 	});
 
+	it("reports a committed save as saved when the post-commit vacuum fails", async () => {
+		const sqlite = process.getBuiltinModule("node:sqlite");
+		let vacuums = 0;
+		class BusyVacuum extends sqlite.DatabaseSync {
+			override exec(sql: string): void {
+				if (sql === "PRAGMA incremental_vacuum") {
+					vacuums++;
+					throw new Error("database is locked");
+				}
+				super.exec(sql);
+			}
+		}
+		const getBuiltinModule = process.getBuiltinModule.bind(process);
+		vi.spyOn(process, "getBuiltinModule").mockImplementation((name) =>
+			name === "node:sqlite" ? { ...sqlite, DatabaseSync: BusyVacuum } : getBuiltinModule(name),
+		);
+		const first = await store.save(captureWorkspaceSnapshot(fixture(), "root", "S1", date), null);
+		const second = await store.save(captureWorkspaceSnapshot(first.workspace, "root", "S2", date), first.token);
+		const focused = structuredClone(second.workspace);
+		focused.focus = { scopeId: "root", stage: "S2" };
+		const fastSaved = await store.save(focused, second.token);
+		expect(vacuums).toBe(3);
+		expect(await store.load()).toEqual(fastSaved);
+		expect(fastSaved.workspace.snapshots.map(({ stage }) => stage)).toEqual(["S1", "S2"]);
+	});
+
 	it("leaves the winning CAS revision intact after a failed SQL write and permits a retry", async () => {
 		const first = await store.save(captureWorkspaceSnapshot(fixture(), "root", "S1", date), null);
 		const stale = new WorkspaceStore(directory, "notebook");
@@ -433,6 +460,19 @@ describe.skipIf(!Sqlite)("SQLite workspace storage", () => {
 		expect(await readFile(marker)).toEqual(pointer);
 		expect(await readFile(backup, "utf8")).toBe(legacy);
 	});
+});
+
+it("uses the JSON fallback when the runtime throws for the SQLite builtin", async () => {
+	const getBuiltinModule = process.getBuiltinModule.bind(process);
+	vi.spyOn(process, "getBuiltinModule").mockImplementation((name) => {
+		if (name === "node:sqlite") throw new Error("No such built-in module: node:sqlite");
+		return getBuiltinModule(name);
+	});
+	expect(workspaceSqliteBuiltin()).toBeUndefined();
+	const saved = await store.save(captureWorkspaceSnapshot(fixture(), "root", "S1", date), null);
+	expect(JSON.parse(await readFile(marker, "utf8"))).toMatchObject({ format: "pi-threat-model-json-patch-v1" });
+	expect(await store.load()).toEqual(saved);
+	expect(await readdir(directory)).toEqual(["notebook.workspace.json"]);
 });
 
 it("replays compact JSON checkpoints when SQLite is missing and keeps that file authoritative", async () => {

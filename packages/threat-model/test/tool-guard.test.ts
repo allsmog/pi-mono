@@ -3,7 +3,12 @@ import { mkdir, mkdtemp, realpath, rm, symlink, writeFile } from "node:fs/promis
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { isModelingToolAllowed, isWorkspaceSourcePath, readSourceSlice } from "../src/security/tool-guard.ts";
+import {
+	isModelingToolAllowed,
+	isWorkspaceSourceDirectory,
+	isWorkspaceSourcePath,
+	readSourceSlice,
+} from "../src/security/tool-guard.ts";
 
 let temporary: string;
 let root: string;
@@ -68,6 +73,76 @@ describe("guarded source slices", () => {
 			".env.",
 		]) {
 			expect(isWorkspaceSourcePath(file)).toBe(false);
+		}
+	});
+
+	it("denies common credential stores, state files, and shell histories", () => {
+		for (const file of [
+			".git-credentials",
+			"home/.pgpass",
+			"web/.htpasswd",
+			"infra/terraform.tfstate",
+			"infra/terraform.tfstate.backup",
+			"infra/prod.tfvars",
+			"infra/prod.auto.tfvars.json",
+			".vault-token",
+			"gcloud/application_default_credentials.json",
+			"deploy/service-account.json",
+			"deploy/service_account-prod.json",
+			"keys/server.ppk",
+			"keys/AuthKey_ABC123.p8",
+			".yarnrc.yml",
+			".dockercfg",
+			"kubeconfig",
+			"ops/kubeconfig.yaml",
+			"ops/cluster.kubeconfig",
+			".kube/config",
+			".bash_history",
+			".zsh_history",
+			".python_history",
+			".node_repl_history",
+			".psql_history",
+			"fish_history",
+			".history",
+			".boto",
+			".s3cfg",
+		]) {
+			expect([file, isWorkspaceSourcePath(file)]).toEqual([file, false]);
+		}
+	});
+
+	it("keeps source code whose names only mention secrets or credentials", () => {
+		for (const file of [
+			"src/credential-provider.ts",
+			"src/secrets/manager.ts",
+			"src/secrets/index.js",
+			"lib/Credentials/store.py",
+			"pkg/secret_rotation.go",
+			"crates/secrets/src/lib.rs",
+			"src/use_history.ts",
+		]) {
+			expect([file, isWorkspaceSourcePath(file)]).toEqual([file, true]);
+		}
+		for (const directory of ["src/secrets", "lib/Credentials", "packages/env"]) {
+			expect([directory, isWorkspaceSourceDirectory(directory)]).toEqual([directory, true]);
+		}
+		for (const file of [
+			"secrets.json",
+			"config/secrets.yaml",
+			"config/credentials.ini",
+			"src/secrets/prod.env",
+			"src/secrets/values.yml",
+			"src/Credentials/notes.txt",
+			".secrets/loader.ts",
+			"src/.env.ts",
+			"src/.env/loader.ts",
+			".aws/credentials.py",
+			"keys/server.key",
+		]) {
+			expect([file, isWorkspaceSourcePath(file)]).toEqual([file, false]);
+		}
+		for (const directory of [".secrets", ".kube", ".env.d", "src/../secrets"]) {
+			expect([directory, isWorkspaceSourceDirectory(directory)]).toEqual([directory, false]);
 		}
 	});
 

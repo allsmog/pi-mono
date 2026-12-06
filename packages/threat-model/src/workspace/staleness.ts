@@ -4,7 +4,7 @@ import { isDeepStrictEqual } from "node:util";
 import type { Evidence } from "../architecture.ts";
 import type { FlowGraph } from "../flow-graph.ts";
 import type { ModelRecordRef } from "../review.ts";
-import { adaptFlowGraph, indexFlowGraph } from "../scope/flow-adapter.ts";
+import { adaptFlowGraph, type FlowAdapterOptions, indexFlowGraph } from "../scope/flow-adapter.ts";
 import type { ManifestScan } from "../scope/manifest-scanner.ts";
 import { isWorkspaceSourcePath, readBoundedWorkspaceSource, type SourceReadFailure } from "../security/tool-guard.ts";
 import type { ModelRecords, StageId, ThreatModelWorkspace } from "../workspace.ts";
@@ -32,13 +32,15 @@ type FreshnessStatus =
 			reason:
 				| SourceReadFailure
 				| "invalid-range"
-				| "missing-source-hash"
-				| "source-budget-exhausted"
-				| "missing-current-graph"
 				| "missing-graph-reference"
 				| "ambiguous-graph-reference"
 				| "unavailable-basis"
 				| "unresolved-basis";
+	  }
+	| {
+			/** Not checked in this pass, with no sign of change; unlike "unavailable", it does not invalidate dependents. */
+			status: "unverified";
+			reason: "missing-source-hash" | "source-budget-exhausted" | "missing-current-graph" | "unverified-basis";
 	  }
 	| { status: "attributed" | "inference" };
 
@@ -230,20 +232,24 @@ export function reconcileWorkspaceSurvey(
 	workspace: ThreatModelWorkspace,
 	graph: FlowGraph,
 	manifests: ManifestScan,
+	signal?: undefined,
+	options?: FlowAdapterOptions,
 ): SurveyReconciliation;
 export function reconcileWorkspaceSurvey(
 	workspace: ThreatModelWorkspace,
 	graph: FlowGraph,
 	manifests: ManifestScan,
 	signal: AbortSignal,
+	options?: FlowAdapterOptions,
 ): Promise<SurveyReconciliation>;
 export function reconcileWorkspaceSurvey(
 	workspace: ThreatModelWorkspace,
 	graph: FlowGraph,
 	manifests: ManifestScan,
 	signal?: AbortSignal,
+	options?: FlowAdapterOptions,
 ) {
-	const work = reconcileSurvey(workspace, graph, manifests);
+	const work = reconcileSurvey(workspace, graph, manifests, options);
 	if (signal) return drainCooperatively(work, signal);
 	let result = work.next();
 	while (!result.done) result = work.next();
@@ -254,10 +260,11 @@ function* reconcileSurvey(
 	workspace: ThreatModelWorkspace,
 	rawGraph: FlowGraph,
 	manifests: ManifestScan,
+	options: FlowAdapterOptions | undefined,
 ): Generator<void, SurveyReconciliation> {
 	const graph = withoutGraphExcerpts(rawGraph);
 	// Adapt the raw survey first so a new version of a graph node does not create a second scope for it.
-	const architecture = adaptFlowGraph(graph, manifests);
+	const architecture = adaptFlowGraph(graph, manifests, options);
 	yield;
 	const { survey, nodes, edges } = yield* versionSurveyGraph(workspace.flowGraph, graph);
 	let ticks = 0;
@@ -542,22 +549,23 @@ function pruneSurveyGraph(
 	collectCitations(liveRecords);
 	for (const snapshot of snapshots) collectCitations(snapshot.records);
 
-	const edges = combinedEdges.filter((edge) => !edge.id.startsWith("survey:") || citedEdges.has(edge.id));
+	// Keep the latest survey plus anything a record still cites, whether the ID came from the
+	// analyzer or from survey versioning. Everything else is a removed or renamed component.
+	const edges = combinedEdges.filter((edge) => citedEdges.has(edge.id));
 	for (const edge of edges) {
 		citedNodes.add(edge.source);
 		citedNodes.add(edge.target);
 	}
 	const nodeById = new Map(combinedNodes.map((node) => [node.id, node]));
 	for (const node of combinedNodes) {
-		if (!node.id.startsWith("survey:") || citedNodes.has(node.id)) {
-			let parentId = node.parentId;
-			while (parentId !== undefined && !citedNodes.has(parentId)) {
-				citedNodes.add(parentId);
-				parentId = nodeById.get(parentId)?.parentId;
-			}
+		if (!citedNodes.has(node.id)) continue;
+		let parentId = node.parentId;
+		while (parentId !== undefined && !citedNodes.has(parentId)) {
+			citedNodes.add(parentId);
+			parentId = nodeById.get(parentId)?.parentId;
 		}
 	}
-	const nodes = combinedNodes.filter((node) => !node.id.startsWith("survey:") || citedNodes.has(node.id));
+	const nodes = combinedNodes.filter((node) => citedNodes.has(node.id));
 	return { nodes, edges };
 }
 
@@ -709,7 +717,7 @@ function compareSource(
 	}
 	if (sha256 !== undefined) {
 		const source = sources.get(file);
-		if (!source) return { status: "unavailable", reason: "source-budget-exhausted" };
+		if (!source) return { status: "unverified", reason: "source-budget-exhausted" };
 		if (!source.ok) return { status: "unavailable", reason: source.reason };
 		if (sha256 !== source.sha256) return { status: "stale", reason: "source-hash-changed" };
 		if (endLine > source.lineCount) return { status: "unavailable", reason: "invalid-range" };
@@ -719,7 +727,7 @@ function compareSource(
 		return { status: "stale", reason: "source-revision-changed" };
 	}
 	// A matching revision does not establish what is in the working tree, including uncommitted edits.
-	return { status: "unavailable", reason: "missing-source-hash" };
+	return { status: "unverified", reason: "missing-source-hash" };
 }
 
 function* indexGraph(graph: FlowGraph): Generator<void, GraphIndex> {
@@ -774,7 +782,7 @@ function compareGraphEvidence(
 ): FreshnessStatus {
 	const { nodeIds, edgeIds } = provenance;
 	if (!nodeIds.length && !edgeIds.length) return { status: "unavailable", reason: "missing-graph-reference" };
-	if (!compare) return { status: "unavailable", reason: "missing-current-graph" };
+	if (!compare) return { status: "unverified", reason: "missing-current-graph" };
 	const changes = [...nodeIds.map((id) => compare.node(id)), ...edgeIds.map((id) => compare.edge(id))];
 	if (changes.includes("changed")) return { status: "stale", reason: "graph-reference-changed" };
 	if (changes.includes("ambiguous")) return { status: "unavailable", reason: "ambiguous-graph-reference" };
@@ -786,7 +794,7 @@ function* settleInferences(evidence: readonly Evidence[], statuses: Map<string, 
 	let ticks = 0;
 	const known = new Set(evidence.map(({ id }) => id));
 	const dependents = new Map<string, string[]>();
-	const pending = new Map<string, { count: number; unavailable: boolean }>();
+	const pending = new Map<string, { count: number; unavailable: boolean; unverified: boolean }>();
 	for (const { id, provenance } of evidence) {
 		if (provenance.kind !== "inference") continue;
 		let count = 0;
@@ -803,7 +811,7 @@ function* settleInferences(evidence: readonly Evidence[], statuses: Map<string, 
 			else dependents.set(basis, [id]);
 		}
 		if (count === 0) statuses.set(id, { status: "unavailable", reason: "unavailable-basis" });
-		else pending.set(id, { count, unavailable });
+		else pending.set(id, { count, unavailable, unverified: false });
 	}
 	// Process links once without recursion. A known stale basis takes precedence even across a cycle.
 	const settled = [...statuses.keys()];
@@ -814,11 +822,16 @@ function* settleInferences(evidence: readonly Evidence[], statuses: Map<string, 
 			const next = pending.get(id);
 			if (!next) continue;
 			next.unavailable ||= status === "unavailable";
+			next.unverified ||= status === "unverified";
 			if (status === "stale") statuses.set(id, { status: "stale", reason: "stale-basis" });
 			else if (--next.count === 0) {
 				statuses.set(
 					id,
-					next.unavailable ? { status: "unavailable", reason: "unavailable-basis" } : { status: "inference" },
+					next.unavailable
+						? { status: "unavailable", reason: "unavailable-basis" }
+						: next.unverified
+							? { status: "unverified", reason: "unverified-basis" }
+							: { status: "inference" },
 				);
 			} else continue;
 			pending.delete(id);

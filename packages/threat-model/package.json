@@ -1,7 +1,7 @@
 {
 	"name": "@earendil-works/pi-threat-model",
 	"version": "1.5.2",
-	"description": "Serializable contracts for defensive architectural threat modeling",
+	"description": "Schemas, storage, static scope discovery, queries, exporters, and safety guards for defensive architectural threat modeling",
 	"type": "module",
 	"main": "./dist/index.js",
 	"types": "./dist/index.d.ts",
@@ -13,7 +13,7 @@
 		}
 	},
 	"sideEffects": false,
-	"files": ["dist", "README.md"],
+	"files": ["dist", "README.md", "CHANGELOG.md"],
 	"scripts": {
 		"clean": "node ../../scripts/package-files.mjs clean dist",
 		"build": "tsc -p tsconfig.build.json",

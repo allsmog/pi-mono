@@ -191,7 +191,7 @@ describe("workspace freshness", () => {
 		const options = { root, graph: structuredClone(workspace.flowGraph) };
 		expect((await checkWorkspaceFreshness(workspace, options)).evidence).toEqual([
 			{ evidenceId: "matching", status: "fresh", reason: "matching-hash" },
-			{ evidenceId: "unhashed", status: "unavailable", reason: "missing-source-hash" },
+			{ evidenceId: "unhashed", status: "unverified", reason: "missing-source-hash" },
 			{ evidenceId: "old-revision", status: "stale", reason: "source-revision-changed" },
 			{ evidenceId: "missing", status: "unavailable", reason: "unavailable" },
 			{ evidenceId: "invalid-range", status: "unavailable", reason: "invalid-range" },
@@ -217,7 +217,7 @@ describe("workspace freshness", () => {
 		]);
 		expect((await checkWorkspaceFreshness(workspace, { root })).evidence.slice(-3)).toEqual([
 			{ evidenceId: "first-read", status: "fresh", reason: "matching-hash" },
-			{ evidenceId: "over-budget", status: "unavailable", reason: "source-budget-exhausted" },
+			{ evidenceId: "over-budget", status: "unverified", reason: "source-budget-exhausted" },
 			{ evidenceId: "cached", status: "fresh", reason: "matching-hash" },
 		]);
 	});
@@ -249,7 +249,7 @@ describe("workspace freshness", () => {
 		});
 		expect((await checkWorkspaceFreshness(workspace, { root })).evidence[0]).toEqual({
 			evidenceId: "node",
-			status: "unavailable",
+			status: "unverified",
 			reason: "missing-current-graph",
 		});
 	});
@@ -257,10 +257,12 @@ describe("workspace freshness", () => {
 	it("propagates stale and unavailable bases without promoting inference or attribution", async () => {
 		const workspace = fixture([
 			item("dependent", { kind: "inference", basisEvidenceIds: ["infer-unavailable", "infer-stale"] }),
-			item("infer-unavailable", { kind: "inference", basisEvidenceIds: ["unhashed"] }),
+			item("infer-unavailable", { kind: "inference", basisEvidenceIds: ["missing", "infer-unverified"] }),
+			item("infer-unverified", { kind: "inference", basisEvidenceIds: ["unhashed", "unchanged"] }),
 			item("infer-stale", { kind: "inference", basisEvidenceIds: ["changed"] }),
 			item("inferred", { kind: "inference", basisEvidenceIds: ["doc", "unchanged"] }),
 			item("unhashed", source),
+			item("missing", { ...source, file: "absent.txt", sha256 }),
 			item("changed", { ...source, sha256: "0".repeat(64) }),
 			item("doc", { kind: "documentation", reference: "Notes handbook" }),
 			item("unchanged", { ...source, sha256 }),
@@ -270,9 +272,11 @@ describe("workspace freshness", () => {
 		expect((await checkWorkspaceFreshness(workspace, { root })).evidence).toEqual([
 			{ evidenceId: "dependent", status: "stale", reason: "stale-basis" },
 			{ evidenceId: "infer-unavailable", status: "unavailable", reason: "unavailable-basis" },
+			{ evidenceId: "infer-unverified", status: "unverified", reason: "unverified-basis" },
 			{ evidenceId: "infer-stale", status: "stale", reason: "stale-basis" },
 			{ evidenceId: "inferred", status: "inference" },
-			{ evidenceId: "unhashed", status: "unavailable", reason: "missing-source-hash" },
+			{ evidenceId: "unhashed", status: "unverified", reason: "missing-source-hash" },
+			{ evidenceId: "missing", status: "unavailable", reason: "unavailable" },
 			{ evidenceId: "changed", status: "stale", reason: "source-hash-changed" },
 			{ evidenceId: "doc", status: "attributed" },
 			{ evidenceId: "unchanged", status: "fresh", reason: "matching-hash" },
@@ -490,5 +494,90 @@ describe("workspace freshness", () => {
 			surveyFingerprints,
 		});
 		expect(withUserEvidence.regenerationTargets.map(({ stage }) => stage)).toEqual(["S2", "S3", "S4", "S7"]);
+	});
+
+	it("leaves evidence over the source read budget unverified without scheduling regeneration", async () => {
+		const files = Array.from({ length: 513 }, (_, index) => `note-${String(index).padStart(3, "0")}.txt`);
+		await Promise.all(files.map((file) => writeFile(join(root, file), content)));
+		const workspace = fixture(files.map((file) => item(file, { ...source, file, sha256 })));
+		workspace.records.trustZones.push({
+			id: "editor-zone",
+			scopeId: "editor",
+			title: "Editor",
+			trustAssumptions: [],
+			flowNodeIds: [],
+			evidenceIds: [files[512]],
+		});
+		const report = await checkWorkspaceFreshness(workspace, { root, graph: structuredClone(workspace.flowGraph) });
+		expect(report.evidence.slice(-2)).toEqual([
+			{ evidenceId: files[511], status: "fresh", reason: "matching-hash" },
+			{ evidenceId: files[512], status: "unverified", reason: "source-budget-exhausted" },
+		]);
+		expect(report.regenerationTargets).toEqual([]);
+	});
+
+	it("hashes graph source anchors when content is available and leaves the rest unverified", async () => {
+		const workspace = fixture();
+		const graph = structuredClone(workspace.flowGraph);
+		graph.edges[0].evidence = [{ file: "notes.txt", line: 2, text: "save()", kind: "call" }];
+		graph.nodes[0].references = [{ file: "other.txt", line: 1, text: "notes", kind: "reference" }];
+		await writeFile(join(root, "other.txt"), content);
+		const manifests = { modules: [], evidence: [], warnings: [] };
+		const reconciled = reconcileWorkspaceSurvey(workspace, graph, manifests, undefined, {
+			sourceHashes: new Map([["notes.txt", sha256]]),
+		}).workspace;
+		const anchored = (file: string) =>
+			reconciled.records.evidence.find(
+				({ id, provenance }) =>
+					id.startsWith("evidence:graph-source:") && provenance.kind === "source" && provenance.file === file,
+			)!;
+		expect(anchored("notes.txt").provenance).toEqual({
+			kind: "source",
+			file: "notes.txt",
+			line: 2,
+			revision: "notes-v1",
+			sha256,
+		});
+		expect(anchored("other.txt").provenance).not.toHaveProperty("sha256");
+
+		const freshness = async () =>
+			new Map(
+				(await checkWorkspaceFreshness(reconciled, { root, graph: reconciled.flowGraph })).evidence.map(
+					({ evidenceId, ...status }) => [evidenceId, status],
+				),
+			);
+		const before = await freshness();
+		expect(before.get(anchored("notes.txt").id)).toEqual({ status: "fresh", reason: "matching-hash" });
+		expect(before.get(anchored("other.txt").id)).toEqual({ status: "unverified", reason: "missing-source-hash" });
+		const report = await checkWorkspaceFreshness(reconciled, { root, graph: reconciled.flowGraph });
+		expect(report.regenerationTargets).toEqual([]);
+
+		await writeFile(join(root, "notes.txt"), "Save a new note\n");
+		expect((await freshness()).get(anchored("notes.txt").id)).toEqual({
+			status: "stale",
+			reason: "source-hash-changed",
+		});
+	});
+
+	it("prunes analyzer graph IDs that left the survey unless a record cites them", () => {
+		const base = fixture();
+		const [note] = base.flowGraph.nodes;
+		const [save] = base.flowGraph.edges;
+		base.flowGraph.nodes.push(
+			{ ...note, id: "removed", label: "Removed component" },
+			{ ...note, id: "removed-child", parentId: "removed", label: "Removed child" },
+			{ ...note, id: "cited-parent", label: "Cited parent" },
+			{ ...note, id: "cited", parentId: "cited-parent", label: "Cited component" },
+		);
+		base.flowGraph.edges.push(
+			{ ...save, id: "removed-edge", source: "removed", target: "removed-child" },
+			{ ...save, id: "cited-edge", source: "notes", target: "cited" },
+		);
+		base.records.evidence.push(item("cited-flow", { kind: "flow-graph", nodeIds: [], edgeIds: ["cited-edge"] }));
+		const survey = fixture().flowGraph;
+		const { workspace } = reconcileWorkspaceSurvey(base, survey, { modules: [], evidence: [], warnings: [] });
+		// A cited node keeps its ancestors so the hierarchy stays valid.
+		expect(workspace.flowGraph.nodes.map(({ id }) => id).sort()).toEqual(["cited", "cited-parent", "notes"]);
+		expect(workspace.flowGraph.edges.map(({ id }) => id).sort()).toEqual(["cited-edge", "save"]);
 	});
 });

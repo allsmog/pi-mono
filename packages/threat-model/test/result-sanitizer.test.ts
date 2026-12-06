@@ -82,4 +82,58 @@ describe("tool result sanitization", () => {
 		]);
 		expect(result.text).not.toMatch(/secret-a|secret-b|multiline-secret-value|next-line-secret/);
 	});
+
+	it("redacts common cloud, registry, and session credential formats", () => {
+		const secrets = {
+			aws: `AKIA${"ABCDEFGHIJ234567"}`,
+			awsSession: `ASIA${"QRSTUVWXYZ234567"}`,
+			google: `AIza${"Sy0123456789abcdefghijklmnopqrstu-_"}`,
+			stripe: `sk_live_${"4eC39HqLyjWDarjtT1zdp7dc"}`,
+			stripeRestricted: `rk_live_${"51H8abcdefghijklmnop"}`,
+			npm: `npm_${"a".repeat(18)}${"B1".repeat(9)}`,
+			gitlab: `glpat-${"xYz12AbC34dEf56GhI78"}`,
+			github: `ghs_${"16C7e42F292c6912E7710c838347Ae178B4a"}`,
+			jwt: "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U",
+			password: "hunter2-not-real",
+		};
+		const input = [
+			`aws ${secrets.aws} and ${secrets.awsSession}`,
+			`maps(${secrets.google})`,
+			`charge with ${secrets.stripe} or ${secrets.stripeRestricted}`,
+			`registry ${secrets.npm}`,
+			`gitlab ${secrets.gitlab}`,
+			`app ${secrets.github}`,
+			`Bearer ${secrets.jwt}`,
+			`DATABASE_URL=postgres://admin:${secrets.password}@db.internal:5432/app`,
+			'"private_key": "fixture-private-value",',
+			'"private_key_id": "fixture-key-id",',
+			"client_secret = fixture-client-value",
+			"see https://example.com/docs and eyJ.short",
+		].join("\n");
+		const lines = sanitizeToolResult(input).text.split("\n").slice(1, -1);
+		expect(lines).toEqual([
+			"aws [redacted] and [redacted]",
+			"maps([redacted])",
+			"charge with [redacted] or [redacted]",
+			"registry [redacted]",
+			"gitlab [redacted]",
+			"app [redacted]",
+			"Bearer [redacted]",
+			"DATABASE_URL=postgres://[redacted]@db.internal:5432/app",
+			"[redacted]",
+			"[redacted]",
+			"[redacted]",
+			"see https://example.com/docs and eyJ.short",
+		]);
+		for (const value of Object.values(secrets)) expect(lines.join("\n")).not.toContain(value);
+		expect(lines.join("\n")).not.toMatch(/fixture-(?:private|key-id|client)/);
+	});
+
+	it("matches credential URL patterns in linear time on hostile input", () => {
+		const hostile = `${"a.".repeat(16_000)}${"x://".repeat(2_000)}${"u:".repeat(4_000)}`;
+		const started = performance.now();
+		const result = sanitizeToolResult(hostile, { maxBytes: 16 });
+		expect(performance.now() - started).toBeLessThan(500);
+		expect(result.truncated).toBe(true);
+	});
 });

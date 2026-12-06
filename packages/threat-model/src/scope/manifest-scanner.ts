@@ -68,7 +68,7 @@ interface GitIgnoreRule {
 	negated: boolean;
 	directoryOnly: boolean;
 	anchored: boolean;
-	pattern: RegExp;
+	pattern: GitIgnoreGlob;
 }
 
 interface IgnoreScope {
@@ -359,38 +359,64 @@ function parseGitIgnore(text: string): GitIgnoreRule[] {
 	return rules;
 }
 
-function compileGitIgnoreGlob(glob: string): RegExp | undefined {
-	const normalized = glob.replace(/\*{3,}/g, "**");
-	let wildcards = 0;
-	let source = "^";
-	for (let i = 0; i < normalized.length; i++) {
-		const ch = normalized[i];
-		if (ch === "*") {
-			wildcards++;
-			if (wildcards > 8) return undefined;
-			if (normalized[i + 1] === "*") {
-				if (normalized[i + 2] === "/") {
-					source += "(?:.+/)?";
-					i += 2;
-				} else {
-					source += ".*";
-					i++;
-				}
-			} else {
-				source += "[^/]*";
-			}
-		} else if (ch === "?") {
-			wildcards++;
-			if (wildcards > 8) return undefined;
-			source += "[^/]";
-		} else if ("\\^$.|+()[]{}".includes(ch)) {
-			source += `\\${ch}`;
+/** Evaluate one `.gitignore` text, with the scanner's rule limits, against paths relative to its directory. */
+export function createGitIgnoreMatcher(text: string): (path: string, isDirectory: boolean) => boolean {
+	const scopes = [{ directory: ".", rules: parseGitIgnore(text) }];
+	return (path, isDirectory) => isGitIgnored(path, isDirectory, scopes);
+}
+
+/** Pattern segments; `**` as a whole segment matches any number of path segments. */
+type GitIgnoreGlob = readonly string[];
+
+function compileGitIgnoreGlob(glob: string): GitIgnoreGlob | undefined {
+	const segments = glob.split("/");
+	if (segments.some((segment) => !segment)) return undefined;
+	// Only a whole `**` segment crosses directories; other runs of asterisks act as one `*`.
+	const compiled = segments.map((segment) => (segment === "**" ? segment : segment.replace(/\*{2,}/g, "*")));
+	// A trailing `/**` matches everything inside, but not the directory itself.
+	if (compiled.length > 1 && compiled.at(-1) === "**") compiled.splice(-1, 1, "*", "**");
+	return compiled;
+}
+
+/**
+ * Match without backtracking regular expressions: repository-controlled rules must not be able to
+ * stall the scan. Both levels use the greedy wildcard algorithm with one resume point, which is
+ * O(pattern * text) per level.
+ */
+function matchGitIgnoreGlob(glob: GitIgnoreGlob, path: string): boolean {
+	return matchWildcard(glob, path.split("/"), "**", matchGitIgnoreSegment);
+}
+
+function matchGitIgnoreSegment(pattern: string, name: string): boolean {
+	return matchWildcard(pattern, name, "*", (atom, character) => atom === "?" || atom === character);
+}
+
+function matchWildcard<T>(
+	pattern: ArrayLike<T>,
+	text: ArrayLike<T>,
+	star: T,
+	matches: (atom: T, value: T) => boolean,
+): boolean {
+	let p = 0;
+	let t = 0;
+	let resumePattern = -1;
+	let resumeText = 0;
+	while (t < text.length) {
+		if (p < pattern.length && pattern[p] === star) {
+			resumePattern = ++p;
+			resumeText = t;
+		} else if (p < pattern.length && matches(pattern[p], text[t])) {
+			p++;
+			t++;
+		} else if (resumePattern !== -1) {
+			p = resumePattern;
+			t = ++resumeText;
 		} else {
-			source += ch;
+			return false;
 		}
 	}
-	source += "$";
-	return new RegExp(source);
+	while (p < pattern.length && pattern[p] === star) p++;
+	return p === pattern.length;
 }
 
 function isGitIgnored(path: string, isDirectory: boolean, scopes: readonly IgnoreScope[]): boolean {
@@ -400,7 +426,7 @@ function isGitIgnored(path: string, isDirectory: boolean, scopes: readonly Ignor
 		const name = posix.basename(relativePath);
 		for (const rule of scope.rules) {
 			if (rule.directoryOnly && !isDirectory) continue;
-			const matched = rule.anchored ? rule.pattern.test(relativePath) : rule.pattern.test(name);
+			const matched = matchGitIgnoreGlob(rule.pattern, rule.anchored ? relativePath : name);
 			if (matched) ignored = !rule.negated;
 		}
 	}

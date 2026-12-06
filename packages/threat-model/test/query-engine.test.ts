@@ -246,6 +246,10 @@ describe("queryWorkspace", () => {
 		});
 		expect(stale.freshness).toBe("stale");
 		expect(renderWorkspaceQueryResult(stale).text).not.toContain("private/internal-service.ts");
+		const unverified = expectRoute(workspace, request, "evidence", {
+			evidenceFreshness: [{ evidenceId: "source-note", status: "unverified" }],
+		});
+		expect(unverified.freshness).toBe("unverified");
 		const inferred = expectRoute(workspace, { kind: "evidence", evidenceId: "inference-note" }, "evidence", {
 			evidenceFreshness: [{ evidenceId: "inference-note", status: "fresh" }],
 		});
@@ -453,6 +457,9 @@ describe("queryWorkspace", () => {
 			{ status: "fresh", confirmed: true, priority: "later" },
 			{ status: "stale", confirmed: true, priority: "unranked" },
 			{ status: "unavailable", confirmed: true, priority: "unranked" },
+			// Evidence that could not be checked (e.g. over the read budget) keeps its rank, flagged.
+			{ status: "unverified", confirmed: false, priority: "now" },
+			{ status: "unverified", confirmed: true, priority: "later" },
 		] as const;
 
 		for (const { status, confirmed, priority } of cases) {
@@ -463,6 +470,7 @@ describe("queryWorkspace", () => {
 			const [inspector] = projectLiveMitigationRanks(workspace.records, context);
 			const chat = expectRoute(workspace, { kind: "rollup", scopeId: "web" }, "rollup", context);
 			expect(inspector.mitigation.priority).toBe(priority);
+			expect(inspector.unverified).toBe(status === "unverified");
 			expect(chat.mitigationIdsByPriority[priority].items).toEqual([inspector.mitigation.id]);
 			expect(chat.highestKnownPriority).toBe(priority === "unranked" ? null : priority);
 			expect(inspector.appliedOverride).toBe(priority === "later");
@@ -480,6 +488,7 @@ describe("queryWorkspace", () => {
 					projectedPriority: "now",
 					appliedOverride: priority === "later",
 					held: priority === "unranked",
+					unverified: status === "unverified",
 					openContestCount: 0,
 				},
 			]);

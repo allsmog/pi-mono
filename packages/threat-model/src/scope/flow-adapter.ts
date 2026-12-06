@@ -22,13 +22,37 @@ export interface FlowArchitecture {
 	warnings: string[];
 }
 
+export interface FlowAdapterOptions {
+	/**
+	 * Host-computed SHA-256 of the exact workspace file bytes the graph was built from, keyed by POSIX
+	 * relative path. Source anchors in these files get a hash so later freshness checks can compare them.
+	 */
+	sourceHashes?: ReadonlyMap<string, string>;
+}
+
 const ROOT_SCOPE = "scope:root";
+const SHA256 = /^[a-f0-9]{64}$/;
 const IO_KINDS = new Set<Edge["kind"]>(["read", "write", "network", "input", "output", "event"]);
 const ZONE_TITLES = { project: "Project components", host: "Host resources", network: "Network peers" };
 
 /** Seed a review from a graph and optional static manifest inventory; no runtime behavior is asserted. */
-export function adaptFlowGraph(graph: FlowGraph, manifests?: ManifestScan): FlowArchitecture {
+export function adaptFlowGraph(
+	graph: FlowGraph,
+	manifests?: ManifestScan,
+	options: FlowAdapterOptions = {},
+): FlowArchitecture {
 	const { nodes, edges, children } = indexFlowGraph(graph);
+	// Manifest reads already hashed their files; explicit host hashes take precedence.
+	const sourceHashes = new Map<string, string>();
+	for (const { provenance } of manifests?.evidence ?? []) {
+		if (provenance.kind === "source" && provenance.sha256 !== undefined) {
+			sourceHashes.set(provenance.file, provenance.sha256);
+		}
+	}
+	for (const [file, sha256] of options.sourceHashes ?? []) {
+		if (SHA256.test(sha256)) sourceHashes.set(file, sha256);
+	}
+	const anchorSource = { revision: graph.project.gitCommit, sourceHashes };
 	const evidence = new Map<string, Evidence>();
 	const scopes = new Map<string, Scope>();
 	const modules = new Map<string, string>([[".", ROOT_SCOPE]]);
@@ -93,7 +117,7 @@ export function adaptFlowGraph(graph: FlowGraph, manifests?: ManifestScan): Flow
 		const descendants = children.get(node.id) ?? [];
 		const ids = [
 			graphEvidence(evidence, `node:${node.id}`, "Component and boundary label from the FlowGraph.", [node.id], []),
-			...sourceEvidenceIds(evidence, node.references ?? [], graph.project.gitCommit),
+			...sourceEvidenceIds(evidence, node.references ?? [], anchorSource),
 		];
 		let owner = scopes.get(scopeId) ?? root;
 		if (descendants.length) {
@@ -158,7 +182,7 @@ export function adaptFlowGraph(graph: FlowGraph, manifests?: ManifestScan): Flow
 			[source.id, target.id],
 			[edge.id],
 		);
-		const anchors = sourceEvidenceIds(evidence, edge.evidence, graph.project.gitCommit);
+		const anchors = sourceEvidenceIds(evidence, edge.evidence, anchorSource);
 		const ids = [basis, ...anchors];
 		const hasMovementAnchor = edge.evidence.some((anchor) => anchor.kind !== "definition" && isSourceAnchor(anchor));
 		if (!IO_KINDS.has(edge.kind) || !hasMovementAnchor) {
@@ -328,11 +352,16 @@ function isSourceAnchor({ file, line, endLine }: SourceAnchor): boolean {
 	);
 }
 
-function sourceEvidenceIds(evidence: Map<string, Evidence>, anchors: SourceAnchor[], revision?: string): string[] {
+function sourceEvidenceIds(
+	evidence: Map<string, Evidence>,
+	anchors: SourceAnchor[],
+	{ revision, sourceHashes }: { revision?: string; sourceHashes: ReadonlyMap<string, string> },
+): string[] {
 	const ids = new Set<string>();
 	for (const anchor of anchors) {
 		if (!isSourceAnchor(anchor)) continue;
 		const { file, line, endLine } = anchor;
+		const sha256 = sourceHashes.get(file);
 		const id = `evidence:graph-source:${JSON.stringify([file, line, endLine ?? line])}`;
 		ids.add(id);
 		evidence.set(id, {
@@ -344,6 +373,7 @@ function sourceEvidenceIds(evidence: Map<string, Evidence>, anchors: SourceAncho
 				line,
 				...(endLine === undefined || endLine === line ? {} : { endLine }),
 				...(revision ? { revision } : {}),
+				...(sha256 ? { sha256 } : {}),
 			},
 		});
 	}

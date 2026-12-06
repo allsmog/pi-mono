@@ -69,7 +69,12 @@ export function isWorkspaceDigest(value: unknown): value is string {
 
 /** Node 22.19+ provides this builtin; custom builds without it can still open JSON. */
 export function workspaceSqliteBuiltin(): typeof DatabaseSync | undefined {
-	return process.getBuiltinModule("node:sqlite")?.DatabaseSync;
+	try {
+		return process.getBuiltinModule("node:sqlite")?.DatabaseSync;
+	} catch {
+		// Some runtimes throw for an unknown builtin instead of returning undefined.
+		return undefined;
+	}
 }
 
 /** Encode only the workspace header JSON (including focus) without touching body collections. */
@@ -610,6 +615,15 @@ function writeSqlitePayload(db: DatabaseSync, databaseId: string, token: string,
 	);
 }
 
+/** Best effort after COMMIT: a failure here (e.g. SQLITE_BUSY) must not report the committed save as failed. */
+function reclaimFreePages(db: DatabaseSync): void {
+	try {
+		db.exec("PRAGMA incremental_vacuum");
+	} catch {
+		// Free pages are reclaimed by a later save.
+	}
+}
+
 function privateFile(path: string, maxBytes: number): BigIntStats | undefined {
 	const entry = lstatSync(path, { bigint: true, throwIfNoEntry: false });
 	if (!entry) return undefined;
@@ -718,7 +732,7 @@ export function saveWorkspaceSqlite(
 		}
 		writeSqlitePayload(db, databaseId, token, payload);
 		db.exec("COMMIT");
-		db.exec("PRAGMA incremental_vacuum");
+		reclaimFreePages(db);
 		// Closing an uncommitted connection rolls the transaction back on any error above.
 	} finally {
 		db.close();
@@ -746,7 +760,7 @@ export function updateWorkspaceSqliteHeader(
 			header,
 		);
 		db.exec("COMMIT");
-		db.exec("PRAGMA incremental_vacuum");
+		reclaimFreePages(db);
 	} finally {
 		db.close();
 	}

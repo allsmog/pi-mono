@@ -49,7 +49,15 @@ export const WorkspaceQueryRequestSchema = Type.Union([
 ]);
 export type WorkspaceQueryRequest = Static<typeof WorkspaceQueryRequestSchema>;
 
-export type WorkspaceEvidenceFreshness = "fresh" | "stale" | "unavailable" | "attributed" | "inference" | "unknown";
+/** "unverified" means not checked in that pass with no sign of change; it does not hold ranks. */
+export type WorkspaceEvidenceFreshness =
+	| "fresh"
+	| "stale"
+	| "unavailable"
+	| "unverified"
+	| "attributed"
+	| "inference"
+	| "unknown";
 
 export interface WorkspaceQueryContext {
 	/** Host-selected coverage; neither stored stage snapshots nor the request can supply it. */
@@ -293,13 +301,14 @@ function queryScenario(
 		mitigationPriorities: {
 			...proposals,
 			items: proposals.items.map((record, index) => {
-				const { appliedOverride, projectedPriority, held, openContestIds } = ranks[index];
+				const { appliedOverride, projectedPriority, held, unverified, openContestIds } = ranks[index];
 				return {
 					id: record.id,
 					recordedPriority: record.priority,
 					appliedOverride,
 					projectedPriority,
 					held,
+					unverified,
 					openContestCount: openContestIds.length,
 					recommendation: boundedText(record.recommendation),
 					rationale: boundedText(record.rationale),
@@ -331,7 +340,7 @@ function classifyEvidenceFreshness(
 ): WorkspaceEvidenceFreshness {
 	// Attribution and inference are never promoted to a directly checked observation.
 	if (kind === "documentation" || kind === "stakeholder") return "attributed";
-	if (reported === "stale" || reported === "unavailable") return reported;
+	if (reported === "stale" || reported === "unavailable" || reported === "unverified") return reported;
 	if (kind === "inference") return "inference";
 	return reported === "fresh" ? reported : "unknown";
 }
@@ -434,11 +443,12 @@ function projectMitigationRanks(
 		if (!record) throw new Error("Missing model reference.");
 		return record;
 	};
-	const outdated = new Set(
-		(context.evidenceFreshness ?? [])
-			.filter(({ status }) => status === "stale" || status === "unavailable")
-			.map(({ evidenceId }) => evidenceId),
-	);
+	const outdated = new Set<string>();
+	const unchecked = new Set<string>();
+	for (const { evidenceId, status } of context.evidenceFreshness ?? []) {
+		if (status === "stale" || status === "unavailable") outdated.add(evidenceId);
+		else if (status === "unverified") unchecked.add(evidenceId);
+	}
 	const confirmed = new Set(context.confirmedMitigationIds ?? []);
 	return proposals.map((proposal) => {
 		const ranked = prioritizeMitigation({
@@ -450,9 +460,10 @@ function projectMitigationRanks(
 			decisions: records.decisions,
 		});
 		const projectedPriority = ranked.mitigation.priority;
-		const held =
-			ranked.mitigation.evidenceIds.some((id) => outdated.has(id)) ||
-			proposal.evidenceIds.some((id) => outdated.has(id));
+		const linkedEvidenceIds = [...ranked.mitigation.evidenceIds, ...proposal.evidenceIds];
+		const held = linkedEvidenceIds.some((id) => outdated.has(id));
+		// Unchecked evidence keeps its rank; callers can flag it instead of hiding the priority.
+		const unverified = !held && linkedEvidenceIds.some((id) => unchecked.has(id));
 		const appliedOverride = !held && confirmed.has(proposal.id) && ranked.openContestIds.length === 0;
 		if (held) {
 			ranked.mitigation.priority = "unranked";
@@ -461,7 +472,7 @@ function projectMitigationRanks(
 			ranked.mitigation.priority = proposal.priority;
 			ranked.mitigation.rationale = proposal.rationale;
 		}
-		return { ...ranked, appliedOverride, projectedPriority, held };
+		return { ...ranked, appliedOverride, projectedPriority, held, unverified };
 	});
 }
 
@@ -507,7 +518,9 @@ function collectScopeCoverage(
 	for (const { id, provenance } of records.evidence) {
 		if (!evidenceIds.has(id)) continue;
 		const freshness = classifyEvidenceFreshness(provenance.kind, reported.get(id));
-		evidenceCounts[freshness === "attributed" || freshness === "inference" ? "unknown" : freshness]++;
+		evidenceCounts[
+			freshness === "attributed" || freshness === "inference" || freshness === "unverified" ? "unknown" : freshness
+		]++;
 	}
 	const pendingStages = new Set<StageId>();
 	for (const entry of context.pendingStages ?? []) {

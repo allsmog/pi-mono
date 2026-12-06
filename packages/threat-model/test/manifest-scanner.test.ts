@@ -3,7 +3,7 @@ import { link, mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { scanWorkspaceManifests } from "../src/scope/manifest-scanner.ts";
+import { createGitIgnoreMatcher, scanWorkspaceManifests } from "../src/scope/manifest-scanner.ts";
 
 const temporary: string[] = [];
 
@@ -137,5 +137,84 @@ describe("scanWorkspaceManifests", () => {
 		expect(scan.modules).toEqual([]);
 		expect(scan.evidence).toEqual([]);
 		expect(scan.warnings).toEqual(["Workspace directory depth or count limit reached; scan may be incomplete."]);
+	});
+
+	it("applies nested .gitignore rules during the scan", async () => {
+		const directory = await fixture({
+			".gitignore": "generated/\n*.local\n",
+			"services/.gitignore": "/legacy\n!keep.local\n",
+			"generated/package.json": '{"name":"generated"}',
+			"services/legacy/package.json": '{"name":"legacy"}',
+			"services/api/package.json": '{"name":"api"}',
+			"services/api/legacy/package.json": '{"name":"nested-legacy"}',
+		});
+		const scan = await scanWorkspaceManifests(directory);
+		expect(scan.modules.map(({ directory }) => directory)).toEqual(["services/api", "services/api/legacy"]);
+	});
+});
+
+describe("gitignore matching", () => {
+	it("keeps gitignore wildcard, anchoring, directory, negation, and double-asterisk semantics", () => {
+		const matcher = createGitIgnoreMatcher(
+			[
+				"# comment",
+				"*.log",
+				"!keep.log",
+				"build/",
+				"/root-only",
+				"docs/*.md",
+				"**/cache",
+				"assets/**",
+				"a/**/z",
+				"x?z",
+				"lit[1].txt",
+				"\\#hash",
+				"trailing   ",
+			].join("\n"),
+		);
+		const cases: [string, boolean, boolean][] = [
+			["app.log", false, true],
+			["src/deep/app.log", false, true],
+			["keep.log", false, false],
+			["build", true, true],
+			["build", false, false],
+			["src/build", true, true],
+			["root-only", false, true],
+			["src/root-only", false, false],
+			["docs/readme.md", false, true],
+			["docs/sub/readme.md", false, false],
+			["cache", true, true],
+			["a/b/cache", true, true],
+			["assets", true, false],
+			["assets/img/logo.png", false, true],
+			["a/z", false, true],
+			["a/b/c/z", false, true],
+			["a/z/x", false, false],
+			["xyz", false, true],
+			["xz", false, false],
+			["lit[1].txt", false, true],
+			["lit1.txt", false, false],
+			["#hash", false, true],
+			["trailing", false, true],
+			["notes.txt", false, false],
+		];
+		for (const [path, isDirectory, ignored] of cases) {
+			expect([path, isDirectory, matcher(path, isDirectory)]).toEqual([path, isDirectory, ignored]);
+		}
+	});
+
+	it("matches hostile repository rules against long names in linear time", () => {
+		const rules = ["*a*a*a*a*a*a*a*b", "**/*a*a*a*a*a*a*a*a*a*a*a*b/**/c", "a/**/**/**/**/**/**/**/**/b"];
+		const matcher = createGitIgnoreMatcher(rules.join("\n"));
+		const name = "a".repeat(96);
+		const deep = Array.from({ length: 12 }, () => "a".repeat(90)).join("/");
+		const started = performance.now();
+		for (let i = 0; i < 20; i++) {
+			expect(matcher(name, false)).toBe(false);
+			expect(matcher(`${name}/${name}`, true)).toBe(false);
+			expect(matcher(deep, false)).toBe(false);
+		}
+		expect(performance.now() - started).toBeLessThan(100);
+		expect(matcher(`${"a".repeat(60)}b`, false)).toBe(true);
 	});
 });

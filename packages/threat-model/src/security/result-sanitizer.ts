@@ -22,9 +22,19 @@ const secretLimit = 64;
 const secretLengthLimit = 32 * 1024;
 const redacted = "[redacted]";
 const secretAssignment =
-	/(?:api[_-]?key|access[_-]?key|secret(?:[_-]?key)?|token|password|passwd|client[_-]?secret|authorization)["']?\s*[:=]/gi;
+	/(?:api[_-]?key|access[_-]?key|secret(?:[_-]?key)?|token|password|passwd|client[_-]?secret|private[_-]?key(?:[_-]?id)?|authorization)["']?\s*[:=]/gi;
 const emptyOrBlockValue = /^(?:[|>][-+]?\d*)?(?:\s*#.*)?$/;
-const providerToken = /\b(?:sk-(?:ant-)?|gh[pousr]_|github_pat_|xox[baprs]-)[a-z\d_-]{12,}/gi;
+const providerToken = /\b(?:sk-(?:ant-)?|gh[pousr]_|github_pat_|xox[baprs]-|glpat-)[a-z\d_-]{12,}/gi;
+// Case-sensitive formats with fixed prefixes; bounded repetitions keep matching linear.
+const credentialFormats = [
+	/\b(?:AKIA|ASIA)[A-Z\d]{16}\b/g,
+	/\bAIza[\w-]{35}/g,
+	/\b(?:sk|rk)_(?:live|test)_[a-zA-Z\d]{10,}/g,
+	/\bnpm_[a-zA-Z\d]{36}\b/g,
+	/\beyJ[\w-]{8,}\.[\w-]{8,}\.[\w-]{8,}/g,
+];
+// Keep the scheme and host; only the userinfo before `@` is replaced.
+const urlCredentials = /\b([a-z][a-z\d+.-]{0,31}:\/\/)[^\s/:@]{1,256}:[^\s/@]{1,256}@/gi;
 const privateKeyHeader = /-----BEGIN (?:[A-Z\d ]+ )?PRIVATE KEY(?: BLOCK)?-----/i;
 const frameLabel = /\[(?:END )?UNTRUSTED DATA [0-9a-f]{32}\]/g;
 
@@ -93,7 +103,9 @@ export function sanitizeToolResult(text: string, options: ToolResultSanitization
 						redactNextValue = false;
 						return redacted;
 					}
-					return line.replace(providerToken, redacted);
+					return credentialFormats
+						.reduce((text, pattern) => text.replace(pattern, redacted), line.replace(providerToken, redacted))
+						.replace(urlCredentials, `$1${redacted}@`);
 				})
 				.join("\n");
 		}
