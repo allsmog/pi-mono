@@ -39,12 +39,6 @@ import {
 	createCustomMessage,
 } from "./messages.ts";
 export const CURRENT_SESSION_VERSION = 3;
-export const THREAT_MODEL_STAGE_MESSAGE_TYPE = "threat-model-stage";
-
-/** Host-authored transcript cards stay visible but never contribute to model context. */
-export function isDisplayOnlySessionMessage(message: AgentMessage): boolean {
-	return message.role === "custom" && message.customType === THREAT_MODEL_STAGE_MESSAGE_TYPE;
-}
 
 export interface SessionHeader {
 	type: "session";
@@ -524,7 +518,7 @@ export function buildContextEntries(
  */
 /** Project one entry into model-visible messages, applying its latest context edit if any. */
 export function projectContextEntry(entry: SessionEntry, edit: ContextEditEntry | undefined): AgentMessage[] {
-	const messages = sessionEntryToContextMessages(entry).filter((message) => !isDisplayOnlySessionMessage(message));
+	const messages = sessionEntryToContextMessages(entry);
 	if (!edit) return messages;
 	const replacement = edit.replacement;
 	if (replacement === null) return [];

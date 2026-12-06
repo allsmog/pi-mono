@@ -49,6 +49,7 @@ export function prepareThreatModelChat(
 		anchor: [
 			"Threat model · Chat draft (not sent)",
 			...coordinates,
+			"Chat is limited to threat-model and read-only tools until you return with /threat-model.",
 			"Edit and send normally, or use /threat-model to return to Inspect.",
 		],
 		draft: `${question}\nThreat model coordinates (identifiers only):\n${coordinates.join("\n")}`,

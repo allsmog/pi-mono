@@ -4,7 +4,12 @@ import type { ExtensionAPI, ExtensionDisplayTool, ExtensionUIContext } from "../
 import type { GeneratedStage } from "./prompts.ts";
 import type { DraftSummary, ReadRejection, StageFailureCode, StageProgressEvent, StageTool } from "./stage-tools.ts";
 
-export const THREAT_MODEL_STAGE_MESSAGE_TYPE = "threat-model-stage";
+/** Custom session entry type for stage receipts. Custom entries never enter model context. */
+export const THREAT_MODEL_STAGE_ENTRY_TYPE = "threat-model-stage";
+
+export interface StageCardData {
+	content: string;
+}
 
 const stageTitles: Record<GeneratedStage, string> = {
 	S1: "Scope and objectives",
@@ -21,10 +26,10 @@ const toolActivity: Record<StageTool, { label: string; success: string; failure:
 	tm_commit_stage: { label: "commit", success: "draft validated", failure: "draft not accepted" },
 };
 
-type StageActivity = Extract<
-	StageProgressEvent,
-	{ kind: "text-delta" | "tool-call" | "tool-result" | "stage-metrics" }
->;
+/** Tool events pair by provider tool-call ID when the stage engine reports one, otherwise by name in call order. */
+type StageActivity =
+	| Extract<StageProgressEvent, { kind: "text-delta" | "stage-metrics" }>
+	| (Extract<StageProgressEvent, { kind: "tool-call" | "tool-result" }> & { toolCallId?: string });
 type StageToolResult = Extract<StageActivity, { kind: "tool-result" }>;
 
 const readRejectionText: Record<ReadRejection, string> = {
@@ -70,9 +75,10 @@ const failureActions: Record<ReceiptFailureCode, string> = {
 /** Stream public commentary and show only locally matched, host-labeled tool activity. */
 export function createThreatModelStageDisplay(ui: ExtensionUIContext, stage: GeneratedStage) {
 	// Pi owns removal on session changes. The caller finalizes even on cancellation so closed stages stay readable.
-	const stream = ui.openDisplayStream({ label: `Threat model · ${stage} ${stageTitles[stage]}` });
+	// UI contexts without a live display (RPC, print, custom SDK hosts) omit it; stages then run without live activity.
+	const stream = ui.openDisplayStream?.({ label: `Threat model · ${stage} ${stageTitles[stage]}` });
 	if (!stream) return undefined;
-	const pending: { name: StageTool; row: ExtensionDisplayTool }[] = [];
+	const pending: { name: StageTool; toolCallId?: string; row: ExtensionDisplayTool }[] = [];
 	let finished = false;
 	return {
 		onProgress(event: StageActivity): void {
@@ -96,10 +102,12 @@ export function createThreatModelStageDisplay(ui: ExtensionUIContext, stage: Gen
 			const activity = toolActivity[event.name];
 			if (event.kind === "tool-call") {
 				const label = event.name === "tm_commit_stage" ? `${activity.label} ${stage}` : activity.label;
-				pending.push({ name: event.name, row: stream.startTool(label) });
+				pending.push({ name: event.name, toolCallId: event.toolCallId, row: stream.startTool(label) });
 				return;
 			}
-			const index = pending.findIndex(({ name }) => name === event.name);
+			const index = pending.findIndex(({ name, toolCallId }) =>
+				event.toolCallId === undefined ? name === event.name : toolCallId === event.toolCallId,
+			);
 			if (index < 0) return;
 			const [{ row }] = pending.splice(index, 1);
 			const summary = describeToolResult(event);
@@ -175,32 +183,28 @@ export function describeStageFailure(reason: ReceiptFailureCode): string {
 }
 
 /** Build a session receipt from allowlisted host fields only, never provider text or record IDs. */
-export function buildStageCardMessage(event: StageReceipt) {
+export function buildStageCardMessage(event: StageReceipt): { customType: string; content: string } {
 	const stage = `${event.stage} ${stageTitles[event.stage]}`;
 	if (event.kind === "stage-error") {
 		return {
-			customType: THREAT_MODEL_STAGE_MESSAGE_TYPE,
-			display: true,
+			customType: THREAT_MODEL_STAGE_ENTRY_TYPE,
 			content: `${stage}: failed · ${describeStageFailure(event.reason)}`,
 		};
 	}
 	const parts = [`${stage}: complete`, `${event.filesRead} ${event.filesRead === 1 ? "file" : "files"} read`];
 	if (event.counts) parts.push(formatPairedCounts(event.counts, event.pairedCounts));
-	return {
-		customType: THREAT_MODEL_STAGE_MESSAGE_TYPE,
-		display: true,
-		content: parts.join(" · "),
-	};
+	return { customType: THREAT_MODEL_STAGE_ENTRY_TYPE, content: parts.join(" · ") };
 }
 
-/** Render saved receipts as ordinary native transcript cards. */
+/** Render saved receipts as display-only transcript cards. */
 export function registerThreatModelStageRenderer(pi: ExtensionAPI): void {
-	pi.registerMessageRenderer(THREAT_MODEL_STAGE_MESSAGE_TYPE, (message, { outputPad }, theme) => {
+	pi.registerEntryRenderer<StageCardData>(THREAT_MODEL_STAGE_ENTRY_TYPE, (entry, _options, theme) => {
+		const raw = entry.data?.content;
 		const content =
-			typeof message.content === "string"
-				? stripVTControlCharacters(message.content).replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, " ")
+			typeof raw === "string"
+				? stripVTControlCharacters(raw).replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, " ")
 				: "Stage receipt unavailable";
-		const box = new Box(outputPad, 1, (text) => theme.bg("customMessageBg", text));
+		const box = new Box(1, 1, (text) => theme.bg("customMessageBg", text));
 		box.addChild(new Text(`${theme.fg("accent", "Threat model")} · ${content}`, 0, 0));
 		return box;
 	});

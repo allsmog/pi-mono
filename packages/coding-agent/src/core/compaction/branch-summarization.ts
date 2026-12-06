@@ -9,10 +9,14 @@ import type { AgentMessage, StreamFn, ThinkingLevel } from "@earendil-works/pi-a
 import type { RetryCallbacks, RetryPolicy } from "@earendil-works/pi-ai";
 import { contentText, normalizeContext } from "@earendil-works/pi-ai";
 import type { Model, SimpleStreamOptions, Usage } from "@earendil-works/pi-ai/compat";
-import { convertToLlm, createBranchSummaryMessage, createCompactionSummaryMessage } from "../messages.ts";
+import {
+	convertToLlm,
+	createBranchSummaryMessage,
+	createCompactionSummaryMessage,
+	createCustomMessage,
+} from "../messages.ts";
 import {
 	type ContextEditEntry,
-	isDisplayOnlySessionMessage,
 	projectContextEntry,
 	type ReadonlySessionManager,
 	type SessionEntry,
@@ -160,11 +164,12 @@ function getMessageFromEntry(entry: SessionEntry, edit?: ContextEditEntry): Agen
 	switch (entry.type) {
 		case "message":
 			// Skip tool results - context is in assistant's tool call
-			if (entry.message.role === "toolResult" || isDisplayOnlySessionMessage(entry.message)) return undefined;
+			if (entry.message.role === "toolResult") return undefined;
 			return edit ? projectContextEntry(entry, edit)[0] : entry.message;
 
 		case "custom_message":
-			return projectContextEntry(entry, edit)[0];
+			if (edit) return projectContextEntry(entry, edit)[0];
+			return createCustomMessage(entry.customType, entry.content, entry.display, entry.details, entry.timestamp);
 
 		case "branch_summary":
 			return createBranchSummaryMessage(entry.summary, entry.fromId, entry.timestamp);

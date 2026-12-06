@@ -169,90 +169,148 @@ function editQuery(input: Input, data: string): boolean {
 	return previous !== value;
 }
 
-const terminalTextCacheLimit = 2048;
+const minTerminalTextCache = 2048;
+let terminalTextCacheLimit = minTerminalTextCache;
 const terminalTextCache = new Map<string, string>();
+
+/** Hold every displayed string of the open model so navigation never re-sanitizes evicted values. */
+function sizeTerminalTextCache(workspace: ThreatModelWorkspace): void {
+	const records = Object.values(workspace.records).reduce((sum, list) => sum + list.length, 0);
+	// A record shows up to a handful of strings (title, detail, IDs, categories); graph nodes show one label.
+	terminalTextCacheLimit = Math.max(minTerminalTextCache, 8 * records + workspace.flowGraph.nodes.length);
+}
 
 // Redact the complete value before terminal normalization and clipping.
 function terminalText(text: string): string {
 	const cached = terminalTextCache.get(text);
-	if (cached !== undefined) return cached;
+	if (cached !== undefined) {
+		// Refresh recency so the least recently displayed value is evicted first.
+		terminalTextCache.delete(text);
+		terminalTextCache.set(text, cached);
+		return cached;
+	}
 	const { text: sanitized, nonce, truncated } = sanitizeToolResult(text, { maxBytes: 360 });
 	const payload = sanitized.slice(`[UNTRUSTED DATA ${nonce}]\n`.length, -`\n[END UNTRUSTED DATA ${nonce}]`.length);
 	const result =
 		!payload && truncated
 			? "[omitted: value exceeds display limit]"
 			: payload.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, " ") + (truncated ? "…" : "");
-	if (terminalTextCache.size >= terminalTextCacheLimit) {
-		const oldest = terminalTextCache.keys().next().value;
-		if (oldest !== undefined) terminalTextCache.delete(oldest);
+	for (const oldest of terminalTextCache.keys()) {
+		if (terminalTextCache.size < terminalTextCacheLimit) break;
+		terminalTextCache.delete(oldest);
 	}
 	terminalTextCache.set(text, result);
 	return result;
 }
 
-function resolveTarget(
-	records: ThreatModelWorkspace["records"],
+type Records = ThreatModelWorkspace["records"];
+type TargetResolver = (
 	target: ModelRecordRef,
 	fallbackScopeId: string,
-): { title?: string; scopeId: string; view?: View } {
-	switch (target.kind) {
-		case "objective": {
-			const record = records.objectives.find(({ id }) => id === target.id);
-			const owner = records.scopes.find(({ objectiveIds }) => objectiveIds.includes(target.id));
-			return { title: record?.title, scopeId: owner?.id ?? fallbackScopeId, view: record ? "Scopes" : undefined };
+) => { title?: string; scopeId: string; view?: View };
+
+function firstById<T extends { id: string }>(records: readonly T[]): ReadonlyMap<string, T> {
+	const index = new Map<string, T>();
+	for (const record of records) if (!index.has(record.id)) index.set(record.id, record);
+	return index;
+}
+
+function lazily<T>(build: () => T): () => T {
+	let value: T | undefined;
+	return () => {
+		value ??= build();
+		return value;
+	};
+}
+
+/** Resolve review targets through ID maps built on first use instead of scanning records for every row. */
+function createTargetResolver(records: Records): TargetResolver {
+	const objectives = lazily(() => firstById(records.objectives));
+	const scopes = lazily(() => firstById(records.scopes));
+	const objectiveOwners = lazily(() => {
+		const owners = new Map<string, Records["scopes"][number]>();
+		for (const scope of records.scopes) {
+			for (const id of scope.objectiveIds) if (!owners.has(id)) owners.set(id, scope);
 		}
-		case "scope": {
-			const record = records.scopes.find(({ id }) => id === target.id);
-			return { title: record?.title, scopeId: record?.id ?? fallbackScopeId, view: record ? "Scopes" : undefined };
+		return owners;
+	});
+	const trustZones = lazily(() => firstById(records.trustZones));
+	const dataFlows = lazily(() => firstById(records.dataFlows));
+	const scenarios = lazily(() => firstById(records.scenarios));
+	const controls = lazily(() => firstById(records.controlObservations));
+	const impacts = lazily(() => firstById(records.impactAssessments));
+	const mitigations = lazily(() => firstById(records.mitigationPriorities));
+	const evidence = lazily(() => firstById(records.evidence));
+	return (target, fallbackScopeId) => {
+		switch (target.kind) {
+			case "objective": {
+				const record = objectives().get(target.id);
+				const owner = objectiveOwners().get(target.id);
+				return { title: record?.title, scopeId: owner?.id ?? fallbackScopeId, view: record ? "Scopes" : undefined };
+			}
+			case "scope": {
+				const record = scopes().get(target.id);
+				return {
+					title: record?.title,
+					scopeId: record?.id ?? fallbackScopeId,
+					view: record ? "Scopes" : undefined,
+				};
+			}
+			case "trust-zone": {
+				const record = trustZones().get(target.id);
+				return {
+					title: record?.title,
+					scopeId: record?.scopeId ?? fallbackScopeId,
+					view: record ? "DFD" : undefined,
+				};
+			}
+			case "data-flow": {
+				const record = dataFlows().get(target.id);
+				return {
+					title: record?.title,
+					scopeId: record?.scopeId ?? fallbackScopeId,
+					view: record ? "DFD" : undefined,
+				};
+			}
+			case "scenario": {
+				const record = scenarios().get(target.id);
+				return {
+					title: record?.title,
+					scopeId: record?.scopeId ?? fallbackScopeId,
+					view: record ? "Scenarios" : undefined,
+				};
+			}
+			case "control-observation": {
+				const record = controls().get(target.id);
+				const scenario = record ? scenarios().get(record.scenarioId) : undefined;
+				return {
+					title: record?.control,
+					scopeId: scenario?.scopeId ?? fallbackScopeId,
+					view: record && scenario ? "Scenarios" : undefined,
+				};
+			}
+			case "impact-assessment": {
+				const record = impacts().get(target.id);
+				const scenario = record ? scenarios().get(record.scenarioId) : undefined;
+				return {
+					title: record ? `Impact [${record.level}]: ${scenario?.title ?? record.scenarioId}` : undefined,
+					scopeId: scenario?.scopeId ?? fallbackScopeId,
+					view: record && scenario ? "Mitigations" : undefined,
+				};
+			}
+			case "mitigation-priority": {
+				const record = mitigations().get(target.id);
+				const scenario = record ? scenarios().get(record.scenarioId) : undefined;
+				return {
+					title: record?.recommendation,
+					scopeId: scenario?.scopeId ?? fallbackScopeId,
+					view: record && scenario ? "Mitigations" : undefined,
+				};
+			}
+			case "evidence":
+				return { title: evidence().get(target.id)?.summary, scopeId: fallbackScopeId };
 		}
-		case "trust-zone": {
-			const record = records.trustZones.find(({ id }) => id === target.id);
-			return { title: record?.title, scopeId: record?.scopeId ?? fallbackScopeId, view: record ? "DFD" : undefined };
-		}
-		case "data-flow": {
-			const record = records.dataFlows.find(({ id }) => id === target.id);
-			return { title: record?.title, scopeId: record?.scopeId ?? fallbackScopeId, view: record ? "DFD" : undefined };
-		}
-		case "scenario": {
-			const record = records.scenarios.find(({ id }) => id === target.id);
-			return {
-				title: record?.title,
-				scopeId: record?.scopeId ?? fallbackScopeId,
-				view: record ? "Scenarios" : undefined,
-			};
-		}
-		case "control-observation": {
-			const record = records.controlObservations.find(({ id }) => id === target.id);
-			const scenario = record ? records.scenarios.find(({ id }) => id === record.scenarioId) : undefined;
-			return {
-				title: record?.control,
-				scopeId: scenario?.scopeId ?? fallbackScopeId,
-				view: record && scenario ? "Scenarios" : undefined,
-			};
-		}
-		case "impact-assessment": {
-			const record = records.impactAssessments.find(({ id }) => id === target.id);
-			const scenario = record ? records.scenarios.find(({ id }) => id === record.scenarioId) : undefined;
-			return {
-				title: record ? `Impact [${record.level}]: ${scenario?.title ?? record.scenarioId}` : undefined,
-				scopeId: scenario?.scopeId ?? fallbackScopeId,
-				view: record && scenario ? "Mitigations" : undefined,
-			};
-		}
-		case "mitigation-priority": {
-			const record = records.mitigationPriorities.find(({ id }) => id === target.id);
-			const scenario = record ? records.scenarios.find(({ id }) => id === record.scenarioId) : undefined;
-			return {
-				title: record?.recommendation,
-				scopeId: scenario?.scopeId ?? fallbackScopeId,
-				view: record && scenario ? "Mitigations" : undefined,
-			};
-		}
-		case "evidence": {
-			const record = records.evidence.find(({ id }) => id === target.id);
-			return { title: record?.summary, scopeId: fallbackScopeId };
-		}
-	}
+	};
 }
 
 function diagramModel(workspace: ThreatModelWorkspace) {
@@ -405,6 +463,7 @@ function modelRows(
 						rankLabel = "";
 						rankDetail = `${projection} · ${rankDetail}`;
 					}
+					if (live.unverified) rankDetail += " · linked evidence unverified";
 				} else if (liveRanks === null) {
 					rankLabel = "Unverified ";
 					rankDetail = `Live rank unavailable · ${rankDetail}`;
@@ -448,8 +507,9 @@ function modelRows(
 			];
 		}
 		case "Decisions": {
+			const resolveTarget = createTargetResolver(records);
 			const targetHeading = (target: ModelRecordRef) => {
-				const { title } = resolveTarget(records, target, scope.id);
+				const { title } = resolveTarget(target, scope.id);
 				return title ? `${terminalText(title)} (${target.kind})` : `${target.kind} ${terminalText(target.id)}`;
 			};
 			return [
@@ -547,6 +607,7 @@ class ThreatModelInspector implements Component {
 	private readonly keys: KeybindingsManager;
 	private readonly done: (result: InspectorResult) => void;
 	private readonly workspace: ThreatModelWorkspace;
+	private readonly resolveTarget: TargetResolver;
 	private readonly savedSnapshotFocus: UIFocus | undefined;
 	private readonly evidence;
 	private readonly evidenceFreshness;
@@ -607,6 +668,8 @@ class ThreatModelInspector implements Component {
 		const snapshot = workspace.snapshots.find(({ id }) => id === this.focus.snapshotId);
 		this.savedSnapshotFocus = snapshot ? this.focus : undefined;
 		this.workspace = snapshot ? { ...workspace, records: snapshot.records } : workspace;
+		this.resolveTarget = createTargetResolver(this.workspace.records);
+		sizeTerminalTextCache(this.workspace);
 		this.evidence = new Map(this.workspace.records.evidence.map((item) => [item.id, item]));
 		this.queryContext = queryContext;
 		this.notice = notice;
@@ -815,10 +878,8 @@ class ThreatModelInspector implements Component {
 			if (this.scrollLimit > 0) this.scroll = Math.max(0, this.scroll - this.scrollStep);
 		} else if (mermaid && matches("app.threatModel.panDown")) {
 			if (this.scrollLimit > 0) this.scroll = Math.min(this.scrollLimit, this.scroll + this.scrollStep);
-		} else if (mermaid && matches("tui.editor.cursorLeft")) {
-			if (this.shards && this.shards.length > 1) {
-				this.changeShard((this.shardIndex - 1 + this.shards.length) % this.shards.length);
-			}
+		} else if (mermaid && this.shards && this.shards.length > 1 && matches("tui.editor.cursorLeft")) {
+			this.changeShard((this.shardIndex - 1 + this.shards.length) % this.shards.length);
 		} else if (mermaid && this.shards && this.shards.length > 1 && matches("tui.editor.cursorRight")) {
 			this.changeShard((this.shardIndex + 1) % this.shards.length);
 		} else if (parent && (matches("tui.editor.cursorLeft") || matches("app.tree.foldOrUp"))) {
@@ -827,7 +888,7 @@ class ThreatModelInspector implements Component {
 			this.openRecord(this.focus.scopeId, stageViews[row.stage], row.ref);
 			this.detailVisible = true;
 		} else if (this.view === "Decisions" && row?.ref && matches("tui.editor.cursorRight")) {
-			const target = resolveTarget(this.workspace.records, row.ref, this.focus.scopeId);
+			const target = this.resolveTarget(row.ref, this.focus.scopeId);
 			if (target.view && this.workspace.records.scopes.some(({ id }) => id === target.scopeId)) {
 				this.openRecord(target.scopeId, target.view, row.ref);
 				this.detailVisible = true;
@@ -1276,8 +1337,7 @@ class ThreatModelInspector implements Component {
 		];
 		const canOpenRecord =
 			(this.view === "Triage" && Boolean(row?.ref && row.stage)) ||
-			(this.view === "Decisions" &&
-				Boolean(row?.ref && resolveTarget(this.workspace.records, row.ref, this.focus.scopeId).view));
+			(this.view === "Decisions" && Boolean(row?.ref && this.resolveTarget(row.ref, this.focus.scopeId).view));
 		// Place controls for the current view first when the footer has limited room.
 		const hints = [
 			hint("tui.select.cancel", hasLocalMode ? "dismiss" : "close"),

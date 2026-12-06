@@ -6,22 +6,9 @@ import {
 	type UIFocus,
 } from "@earendil-works/pi-threat-model";
 
-export const THREAT_MODEL_FOCUS_ENTRY = "threat-model-focus";
-
-/** A session journal marker, never used to authorize or replace the canonical workspace. */
-export interface ThreatModelFocusPointer {
-	version: 1;
-	focus: UIFocus;
-}
-
 /** Resolve the workspace's saved focus, defaulting to the live root. */
 export function resolveThreatModelFocus(workspace: ThreatModelWorkspace): UIFocus {
 	return workspace.focus ?? { scopeId: workspace.rootScopeId, stage: "S1" };
-}
-
-/** Keep only opaque selection coordinates in Pi's compaction journal. */
-export function createThreatModelFocusPointer(workspace: ThreatModelWorkspace): ThreatModelFocusPointer {
-	return { version: 1, focus: resolveThreatModelFocus(workspace) };
 }
 
 /** Inject a bounded, explicitly untrusted pointer; pending stages must belong to the live focused scope. */

@@ -1,8 +1,8 @@
-import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { lstat, mkdir, readdir, realpath, writeFile } from "node:fs/promises";
+import { constants } from "node:fs";
+import { lstat, mkdir, open as openFile, readdir, realpath, writeFile } from "node:fs/promises";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
-import { isDeepStrictEqual, promisify } from "node:util";
+import { isDeepStrictEqual } from "node:util";
 import {
 	adaptFlowGraph,
 	applyWorkspaceEdit,
@@ -34,7 +34,6 @@ import {
 import { getKeybindings } from "@earendil-works/pi-tui";
 import { getAgentDir } from "../../config.ts";
 import type { ExtensionAPI, ExtensionContext } from "../../core/extensions/types.ts";
-import { isDisplayOnlySessionMessage } from "../../core/session-manager.ts";
 import { analyzeProjectFlow } from "../../flow/project-analysis.ts";
 import {
 	type ChatToolAction,
@@ -43,12 +42,7 @@ import {
 	registerThreatModelChatTools,
 	THREAT_MODEL_CHAT_TOOL_NAMES,
 } from "./chat-tools.ts";
-import {
-	createThreatModelFocusPointer,
-	renderFocusGrounding,
-	resolveThreatModelFocus,
-	THREAT_MODEL_FOCUS_ENTRY,
-} from "./compaction.ts";
+import { renderFocusGrounding, resolveThreatModelFocus } from "./compaction.ts";
 import { type DraftPass, type GeneratedStage, pairedStages } from "./prompts.ts";
 import {
 	draftThreatModelPass,
@@ -63,6 +57,7 @@ import {
 	createThreatModelStageDisplay,
 	describeStageFailure,
 	registerThreatModelStageRenderer,
+	type StageCardData,
 	type StageReceipt,
 } from "./stream-ui.ts";
 import { type InspectorResumeState, inspectThreatModel } from "./tui.ts";
@@ -71,25 +66,22 @@ const stages: readonly GeneratedStage[] = ["S1", "S2", "S3", "S4", "S5", "S6"];
 const feature = "threat-model";
 const chatAnchor = "threat-model-chat-anchor";
 const chatToolNames = new Set<string>(THREAT_MODEL_CHAT_TOOL_NAMES);
-const executeFile = promisify(execFile);
+const readOnlyBuiltinTools = new Set(["read", "grep", "find", "ls"]);
 const probeExcludedDirs = new Set([".git", "node_modules", "dist", "target", "build", "vendor", "venv", "__pycache__"]);
 
 class GenerationCancelled extends Error {}
 class StageGenerationError extends Error {}
 
-type RepoProbe =
-	| {
-			kind: "git";
-			commit?: string;
-			branch: string;
-			clean: boolean;
-			statusDigest: string;
-			dirtyStamp?: string;
-	  }
-	| {
-			kind: "fs";
-			digest: string;
-	  };
+/** HEAD metadata read from Git files. Pi never runs Git in the surveyed tree: its config can execute commands. */
+interface GitHead {
+	commit?: string;
+	branch: string;
+}
+
+interface RepoProbe {
+	digest: string;
+	git?: GitHead;
+}
 
 interface SurveyContext {
 	token: string;
@@ -98,6 +90,7 @@ interface SurveyContext {
 	fingerprints: NonNullable<WorkspaceFreshnessOptions["surveyFingerprints"]>;
 	report: WorkspaceFreshnessReport;
 	probe?: RepoProbe;
+	head?: GitHead;
 }
 
 interface SessionWorkspace {
@@ -106,7 +99,14 @@ interface SessionWorkspace {
 	key: string;
 	store: WorkspaceStore;
 	sessionId: string;
-	handoff?: { state: InspectorResumeState; draft: string; token: string; groundingSkipped?: boolean };
+	handoff?: {
+		state: InspectorResumeState;
+		draft: string;
+		token: string;
+		groundingSkipped?: boolean;
+		/** Active tools before the handoff limited them, restored when the handoff ends. */
+		previousTools: string[];
+	};
 	repoProbe?: RepoProbe;
 	freshness?: {
 		token: string;
@@ -128,7 +128,11 @@ interface PendingAction {
 	scopeId: string;
 }
 
-/** Pi owns the workbench controls and writes; repository data never authorizes either. */
+/**
+ * Pi owns the workbench controls and writes; repository data never authorizes either. Chat edits through tm_* tools
+ * need an explicit approval that defaults to Decline. While an Ask Pi handoff is active, chat is limited to tm_* tools
+ * and read-only built-ins, so injected repository text cannot reach shell or file-write tools from the workbench.
+ */
 export default function threatModelExtension(pi: ExtensionAPI): void {
 	let active: SessionWorkspace | undefined;
 	let currentOperation: AbortController | undefined;
@@ -162,6 +166,7 @@ export default function threatModelExtension(pi: ExtensionAPI): void {
 		// Never discard user edits or another extension's draft.
 		if (ctx.ui.getEditorText() === owner.handoff.draft) ctx.ui.setEditorText("");
 		ctx.ui.setWidget(chatAnchor, undefined);
+		pi.setActiveTools(owner.handoff.previousTools);
 		owner.handoff = undefined;
 	};
 	const reset = (ctx: ExtensionContext): void => {
@@ -249,35 +254,25 @@ export default function threatModelExtension(pi: ExtensionAPI): void {
 				return { consume: true };
 			});
 
-			let probeBefore: RepoProbe | undefined;
-			if (mode === "inspect" && loaded && loaded.workspace.surveyFingerprints !== undefined) {
-				probeBefore = await probeRepo(owner.root, loaded.workspace, signal);
+			if (
+				mode === "inspect" &&
+				loaded &&
+				loaded.workspace.surveyFingerprints !== undefined &&
+				owner.repoProbe &&
+				matchingFreshness(owner, loaded)
+			) {
+				const probe = await probeRepo(owner.root, loaded.workspace, signal);
 				signal.throwIfAborted();
-				if (matchingFreshness(owner, loaded) && sameRepoProbe(owner.repoProbe, probeBefore)) {
-					return loaded;
-				}
-				if (
-					probeBefore?.kind === "git" &&
-					probeBefore.clean &&
-					probeBefore.commit !== undefined &&
-					loaded.workspace.flowGraph.project.gitCommit === probeBefore.commit
-				) {
-					const report = await checkWorkspaceFreshness(loaded.workspace, {
-						root: owner.root,
-						graph: loaded.workspace.flowGraph,
-						signal,
-					});
-					signal.throwIfAborted();
-					owner.freshness = checkedFreshness(loaded, undefined, report);
-					owner.repoProbe = probeBefore;
-					return loaded;
-				}
+				if (sameRepoProbe(owner.repoProbe, probe)) return loaded;
 			}
 
 			let currentGraph: FlowGraph;
 			let manifests: Awaited<ReturnType<typeof scanWorkspaceManifests>>;
 			let fingerprints: NonNullable<WorkspaceFreshnessOptions["surveyFingerprints"]>;
 			let report: WorkspaceFreshnessReport;
+			let head: GitHead | undefined;
+			// Re-probe the surveyed paths after drafting to detect edits made while stages were running.
+			let surveyProbe: { workspace: ThreatModelWorkspace; probe?: RepoProbe };
 			const sharedSurvey =
 				loaded && commandSurvey?.current?.token === loaded.token
 					? { loaded, survey: commandSurvey.current }
@@ -288,17 +283,18 @@ export default function threatModelExtension(pi: ExtensionAPI): void {
 				manifests = sharedSurvey.survey.manifests;
 				fingerprints = sharedSurvey.survey.fingerprints;
 				report = sharedSurvey.survey.report;
-				probeBefore = sharedSurvey.survey.probe;
+				head = sharedSurvey.survey.head;
+				surveyProbe = { workspace: sharedSurvey.loaded.workspace, probe: sharedSurvey.survey.probe };
 			} else {
 				setStatus("Threat model: surveying static architecture");
-				const [graph, scannedManifests, gitProbe] = await Promise.all([
+				const [graph, scannedManifests, gitHead] = await Promise.all([
 					analyzeProjectFlow(owner.root, { mode: "predigest", signal }),
 					scanWorkspaceManifests(owner.root, signal),
-					probeBefore === undefined ? probeGitIfPresent(owner.root, signal) : Promise.resolve(probeBefore),
+					readGitHead(owner.root),
 				]);
 				signal.throwIfAborted();
 				manifests = scannedManifests;
-				probeBefore = gitProbe;
+				head = gitHead;
 				const surveyed = loaded?.workspace ?? seedWorkspace(graph, manifests);
 				const update = await reconcileWorkspaceSurvey(surveyed, graph, manifests, signal);
 				signal.throwIfAborted();
@@ -322,7 +318,7 @@ export default function threatModelExtension(pi: ExtensionAPI): void {
 											)
 										: [],
 							};
-				const workspace = applyGitSurveyStamp(withLedger, probeBefore, fingerprints);
+				const workspace = applyGitSurveyStamp(withLedger, head);
 				if (loaded) {
 					stored = workspace === loaded.workspace ? loaded : await saveCheckedWorkspace(owner, loaded, workspace);
 				} else {
@@ -333,20 +329,16 @@ export default function threatModelExtension(pi: ExtensionAPI): void {
 					);
 				}
 				signal.throwIfAborted();
-				const freshnessGraph =
-					probeBefore?.kind === "git" && probeBefore.commit !== undefined
-						? { ...currentGraph, project: { ...currentGraph.project, gitCommit: probeBefore.commit } }
-						: currentGraph;
 				report = await checkWorkspaceFreshness(stored.workspace, {
 					root: owner.root,
-					graph: freshnessGraph,
+					graph: withCurrentRevision(currentGraph, head),
 					surveyFingerprints: fingerprints,
 					signal,
 				});
 				signal.throwIfAborted();
 				owner.freshness = checkedFreshness(stored, fingerprints, report);
-				owner.repoProbe =
-					probeBefore?.kind === "git" ? probeBefore : await probeFilesystem(owner.root, stored.workspace, signal);
+				owner.repoProbe = await probeFilesystem(owner.root, stored.workspace, head, signal);
+				surveyProbe = { workspace: stored.workspace, probe: owner.repoProbe };
 				if (commandSurvey) {
 					commandSurvey.current = {
 						token: stored.token,
@@ -355,6 +347,7 @@ export default function threatModelExtension(pi: ExtensionAPI): void {
 						fingerprints,
 						report,
 						probe: owner.repoProbe,
+						head,
 					};
 				}
 			}
@@ -365,10 +358,7 @@ export default function threatModelExtension(pi: ExtensionAPI): void {
 			const currentFingerprints = fingerprints.get(selected)!;
 			const initial = nextStages(stored.workspace, selected);
 			let planned = initial;
-			const freshnessGraph =
-				probeBefore?.kind === "git" && probeBefore.commit !== undefined
-					? { ...currentGraph, project: { ...currentGraph.project, gitCommit: probeBefore.commit } }
-					: currentGraph;
+			const freshnessGraph = withCurrentRevision(currentGraph, head);
 			const checkFreshness = (workspace: ThreatModelWorkspace) =>
 				checkWorkspaceFreshness(workspace, {
 					root: owner.root,
@@ -411,8 +401,9 @@ export default function threatModelExtension(pi: ExtensionAPI): void {
 			const generated = planned.filter((stage) => stage !== "S7");
 			const publish = (event: StageReceipt) => {
 				if (active !== owner || !isActive(ctx)) return;
-				// While chat is settling, Pi queues this as a transcript append, not a continuation.
-				pi.sendMessage(buildStageCardMessage(event), { triggerTurn: false });
+				// A custom entry is a durable transcript card that never enters model context or compaction.
+				const { customType, content } = buildStageCardMessage(event);
+				pi.appendEntry<StageCardData>(customType, { content });
 			};
 			const passes: readonly DraftPass[] = ["D1", "A1", "A2"];
 			// An incomplete existing pair or an explicitly incompatible transport retains standalone drafting.
@@ -526,11 +517,7 @@ export default function threatModelExtension(pi: ExtensionAPI): void {
 			signal.throwIfAborted();
 			if (planned.length || initial.includes("S7")) {
 				try {
-					const ready = applyGitSurveyStamp(
-						captureWorkspaceSnapshot(stored.workspace, selected, "S7"),
-						probeBefore,
-						fingerprints,
-					);
+					const ready = applyGitSurveyStamp(captureWorkspaceSnapshot(stored.workspace, selected, "S7"), head);
 					signal.throwIfAborted();
 					stored = await saveCheckedWorkspace(owner, stored, ready);
 				} catch (error) {
@@ -542,9 +529,10 @@ export default function threatModelExtension(pi: ExtensionAPI): void {
 			const refreshed = await checkFreshness(stored.workspace);
 			signal.throwIfAborted();
 			owner.freshness = checkedFreshness(stored, fingerprints, refreshed);
-			if (owner.repoProbe?.kind !== "git") {
-				owner.repoProbe = await probeFilesystem(owner.root, stored.workspace, signal);
-			}
+			const unchanged =
+				surveyProbe.probe &&
+				sameRepoProbe(surveyProbe.probe, await probeFilesystem(owner.root, surveyProbe.workspace, head, signal));
+			owner.repoProbe = unchanged ? await probeFilesystem(owner.root, stored.workspace, head, signal) : undefined;
 			return stored;
 		} catch (error) {
 			saveConflict ||= isConflict(error);
@@ -840,7 +828,11 @@ export default function threatModelExtension(pi: ExtensionAPI): void {
 							: "This record's identifiers cannot be transferred safely.";
 						continue;
 					}
-					owner.handoff = { state: resume, draft: chat.draft, token: stored.token };
+					const previousTools = pi.getActiveTools();
+					owner.handoff = { state: resume, draft: chat.draft, token: stored.token, previousTools };
+					pi.setActiveTools(
+						previousTools.filter((name) => chatToolNames.has(name) || readOnlyBuiltinTools.has(name)),
+					);
 					ctx.ui.setWidget(chatAnchor, chat.anchor);
 					ctx.ui.setEditorText(chat.draft);
 					return;
@@ -905,10 +897,6 @@ export default function threatModelExtension(pi: ExtensionAPI): void {
 		handler: open,
 	});
 	registerThreatModelStageRenderer(pi);
-	pi.on("context", (event) => {
-		const messages = event.messages.filter((message) => !isDisplayOnlySessionMessage(message));
-		if (messages.length !== event.messages.length) return { messages };
-	});
 	pi.on("session_start", async (event, ctx) => {
 		if (event.reason === "reload" || !isActive(ctx)) reset(ctx);
 		if (event.reason === "startup" && pi.getFlag(feature) === true) await open("", ctx);
@@ -992,13 +980,6 @@ export default function threatModelExtension(pi: ExtensionAPI): void {
 			const stages = focus.snapshotId ? [] : focusedPendingStages(owner, saved, focus.scopeId);
 			return { systemPrompt: `${event.systemPrompt}\n\n${renderFocusGrounding(saved.workspace, stages)}` };
 		}
-	});
-	pi.on("session_compact", async (_event, ctx) => {
-		if (!active || !isActive(ctx)) return;
-		const owner = active;
-		const saved = await owner.store.load().catch(() => undefined);
-		if (saved && active === owner && isActive(ctx))
-			pi.appendEntry(THREAT_MODEL_FOCUS_ENTRY, createThreatModelFocusPointer(saved.workspace));
 	});
 }
 
@@ -1187,74 +1168,26 @@ function resolveLiveScopeId(workspace: ThreatModelWorkspace): string {
 	return workspace.records.scopes.some(({ id }) => id === focused) ? focused : workspace.rootScopeId;
 }
 
-function hasSurveyFingerprintDrift(
-	workspace: ThreatModelWorkspace,
-	fingerprints: NonNullable<WorkspaceFreshnessOptions["surveyFingerprints"]>,
-): boolean {
-	const saved = new Map(
-		workspace.surveyFingerprints?.map(({ scopeId, stage, fingerprint }) => [
-			JSON.stringify([scopeId, stage]),
-			fingerprint,
-		]),
-	);
-	for (const { id: scopeId } of workspace.records.scopes) {
-		const completed = completedStagesForScope(workspace, scopeId);
-		const current = fingerprints.get(scopeId);
-		if (!current) continue;
-		for (const stage of ["S1", "S2"] as const) {
-			if (completed.has(stage) && saved.get(JSON.stringify([scopeId, stage])) !== current[stage]) return true;
-		}
-	}
-	return false;
+function withCurrentRevision(graph: FlowGraph, head: GitHead | undefined): FlowGraph {
+	return head?.commit === undefined ? graph : { ...graph, project: { ...graph.project, gitCommit: head.commit } };
 }
 
-function applyGitSurveyStamp(
-	workspace: ThreatModelWorkspace,
-	probe: RepoProbe | undefined,
-	fingerprints: NonNullable<WorkspaceFreshnessOptions["surveyFingerprints"]>,
-): ThreatModelWorkspace {
-	if (probe?.kind !== "git") return workspace;
-	const { project } = workspace.flowGraph;
-	// Record gitCommit only when the tree is clean and no completed S1/S2 stage has pending survey drift.
-	const nextCommit = probe.clean && !hasSurveyFingerprintDrift(workspace, fingerprints) ? probe.commit : undefined;
-	const nextBranch = probe.clean ? probe.branch : project.gitBranch;
-	if (project.gitCommit === nextCommit && project.gitBranch === nextBranch) return workspace;
-	const nextProject = { ...project, gitBranch: nextBranch };
-	if (nextCommit !== undefined) nextProject.gitCommit = nextCommit;
-	else delete nextProject.gitCommit;
-	return { ...workspace, flowGraph: { ...workspace.flowGraph, project: nextProject } };
+function applyGitSurveyStamp(workspace: ThreatModelWorkspace, head: GitHead | undefined): ThreatModelWorkspace {
+	if (!head) return workspace;
+	const { gitCommit, ...project } = workspace.flowGraph.project;
+	// Git files alone cannot rule out uncommitted changes, so a survey never certifies a commit.
+	if (gitCommit === undefined && project.gitBranch === head.branch) return workspace;
+	return { ...workspace, flowGraph: { ...workspace.flowGraph, project: { ...project, gitBranch: head.branch } } };
 }
 
 function sameRepoProbe(a: RepoProbe | undefined, b: RepoProbe | undefined): boolean {
-	if (!a || !b || a.kind !== b.kind) return false;
-	if (a.kind === "fs" && b.kind === "fs") return a.digest === b.digest;
-	if (a.kind === "git" && b.kind === "git") {
-		if (a.commit !== b.commit || a.clean !== b.clean || a.statusDigest !== b.statusDigest) return false;
-		if (a.clean) return true;
-		return a.dirtyStamp !== undefined && a.dirtyStamp === b.dirtyStamp;
-	}
-	return false;
-}
-
-async function findGitRoot(root: string): Promise<{ inGit: boolean; isRepoRoot: boolean }> {
-	let current = root;
-	for (let depth = 0; depth < 64; depth++) {
-		try {
-			await lstat(join(current, ".git"));
-			return { inGit: true, isRepoRoot: current === root };
-		} catch {
-			const parent = dirname(current);
-			if (parent === current) return { inGit: false, isRepoRoot: false };
-			current = parent;
-		}
-	}
-	return { inGit: false, isRepoRoot: false };
-}
-
-async function probeGitIfPresent(root: string, signal?: AbortSignal): Promise<RepoProbe | undefined> {
-	const git = await findGitRoot(root);
-	if (!git.inGit) return undefined;
-	return probeGitRepo(root, git.isRepoRoot, signal);
+	return (
+		a !== undefined &&
+		b !== undefined &&
+		a.digest === b.digest &&
+		a.git?.commit === b.git?.commit &&
+		a.git?.branch === b.git?.branch
+	);
 }
 
 async function probeRepo(
@@ -1262,18 +1195,105 @@ async function probeRepo(
 	workspace: ThreatModelWorkspace,
 	signal?: AbortSignal,
 ): Promise<RepoProbe | undefined> {
-	const git = await findGitRoot(root);
-	if (git.inGit) return probeGitRepo(root, git.isRepoRoot, signal);
-	return probeFilesystem(root, workspace, signal);
+	return probeFilesystem(root, workspace, await readGitHead(root), signal);
 }
 
-function nthSpaceTail(line: string, count: number): string | undefined {
-	let pos = -1;
-	for (let i = 0; i < count; i++) {
-		pos = line.indexOf(" ", pos + 1);
-		if (pos === -1) return undefined;
+const gitObjectId = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
+const maxGitMetadataBytes = 64 * 1024;
+const maxPackedRefsBytes = 16 * 1024 * 1024;
+
+/** Read HEAD from Git's files without running Git, which would honor repository config such as core.fsmonitor. */
+async function readGitHead(root: string): Promise<GitHead | undefined> {
+	const gitDir = await findGitDir(root);
+	if (!gitDir) return undefined;
+	const common = (await readGitFile(join(gitDir, "commondir"), maxGitMetadataBytes))?.trim();
+	const commonDir = common ? resolve(gitDir, common) : gitDir;
+	const head = (await readGitFile(join(gitDir, "HEAD"), maxGitMetadataBytes))?.trim();
+	if (!head) return undefined;
+	if (gitObjectId.test(head)) return { commit: head, branch: "Detached HEAD" };
+	if (!head.startsWith("ref: ")) return undefined;
+	const ref = head.slice("ref: ".length).trim();
+	if (!validGitRefName(ref)) return undefined;
+	const commit = await resolveGitRef(gitDir, commonDir, ref);
+	return { commit, branch: (ref.startsWith("refs/heads/") ? ref.slice("refs/heads/".length) : ref).slice(0, 160) };
+}
+
+async function findGitDir(root: string): Promise<string | undefined> {
+	let current = root;
+	for (let depth = 0; depth < 64; depth++) {
+		const dotGit = join(current, ".git");
+		const entry = await lstat(dotGit).catch(() => undefined);
+		if (entry?.isDirectory()) return dotGit;
+		if (entry?.isFile()) {
+			// Linked worktrees and submodules use a `.git` file that names the real Git directory.
+			const pointer = (await readGitFile(dotGit, maxGitMetadataBytes))?.trim();
+			return pointer?.startsWith("gitdir: ") ? resolve(current, pointer.slice("gitdir: ".length).trim()) : undefined;
+		}
+		if (entry) return undefined;
+		const parent = dirname(current);
+		if (parent === current) return undefined;
+		current = parent;
 	}
-	return line.slice(pos + 1);
+	return undefined;
+}
+
+function validGitRefName(ref: string): boolean {
+	return (
+		ref.length <= 1024 &&
+		ref.startsWith("refs/") &&
+		!/[\p{Cc}\\]/u.test(ref) &&
+		ref.split("/").every((part) => part.length > 0 && !part.startsWith("."))
+	);
+}
+
+async function resolveGitRef(gitDir: string, commonDir: string, initial: string): Promise<string | undefined> {
+	let ref = initial;
+	for (let depth = 0; depth < 5; depth++) {
+		// Per-worktree refs live in the worktree's Git directory; shared refs live in the common directory.
+		const loose =
+			(await readGitFile(join(gitDir, ref), maxGitMetadataBytes)) ??
+			(commonDir === gitDir ? undefined : await readGitFile(join(commonDir, ref), maxGitMetadataBytes));
+		if (loose === undefined) {
+			const packed = await readGitFile(join(commonDir, "packed-refs"), maxPackedRefsBytes);
+			for (const line of packed?.split("\n") ?? []) {
+				if (!line || line.startsWith("#") || line.startsWith("^")) continue;
+				const space = line.indexOf(" ");
+				if (space > 0 && line.slice(space + 1).trimEnd() === ref) {
+					const oid = line.slice(0, space);
+					return gitObjectId.test(oid) ? oid : undefined;
+				}
+			}
+			return undefined;
+		}
+		const value = loose.trim();
+		if (gitObjectId.test(value)) return value;
+		if (!value.startsWith("ref: ")) return undefined;
+		ref = value.slice("ref: ".length).trim();
+		if (!validGitRefName(ref)) return undefined;
+	}
+	return undefined;
+}
+
+/** Read a bounded regular file without following a final symlink or blocking on a FIFO. */
+async function readGitFile(path: string, maxBytes: number): Promise<string | undefined> {
+	let handle: Awaited<ReturnType<typeof openFile>> | undefined;
+	try {
+		handle = await openFile(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+		const info = await handle.stat();
+		if (!info.isFile() || info.size > maxBytes) return undefined;
+		const buffer = Buffer.alloc(info.size);
+		let length = 0;
+		while (length < buffer.length) {
+			const { bytesRead } = await handle.read(buffer, length, buffer.length - length, length);
+			if (bytesRead === 0) break;
+			length += bytesRead;
+		}
+		return buffer.toString("utf8", 0, length);
+	} catch {
+		return undefined;
+	} finally {
+		await handle?.close();
+	}
 }
 
 async function statPathDigest(
@@ -1315,77 +1335,10 @@ async function statPathDigest(
 	return hash.digest("hex");
 }
 
-async function probeGitRepo(root: string, isRepoRoot: boolean, signal?: AbortSignal): Promise<RepoProbe | undefined> {
-	try {
-		const { stdout } = await executeFile(
-			"git",
-			[
-				"--no-optional-locks",
-				"-C",
-				root,
-				"status",
-				"--porcelain=v2",
-				"--branch",
-				"--untracked-files=normal",
-				"-z",
-				"--",
-				".",
-			],
-			{ timeout: 3000, maxBuffer: 4 * 1024 * 1024, signal },
-		);
-		let oid: string | undefined;
-		let head: string | undefined;
-		const statusEntries: string[] = [];
-		const dirtyPaths: string[] = [];
-		let hasUntrackedDir = false;
-		const tokens = stdout.split("\0");
-		for (let i = 0; i < tokens.length; i++) {
-			const entry = tokens[i];
-			if (!entry) continue;
-			if (entry.startsWith("# ")) {
-				if (entry.startsWith("# branch.oid ")) oid = entry.slice("# branch.oid ".length).trim();
-				else if (entry.startsWith("# branch.head ")) head = entry.slice("# branch.head ".length).trim();
-				continue;
-			}
-			if (entry.startsWith("2 ")) {
-				const origPath = tokens[++i] ?? "";
-				statusEntries.push(`${entry}\0${origPath}`);
-				const path = nthSpaceTail(entry, 9);
-				if (path) dirtyPaths.push(path);
-				continue;
-			}
-			statusEntries.push(entry);
-			if (entry.startsWith("? ")) {
-				const path = entry.slice(2);
-				if (path.endsWith("/")) hasUntrackedDir = true;
-				else if (path) dirtyPaths.push(path);
-			} else if (entry.startsWith("1 ")) {
-				const path = nthSpaceTail(entry, 8);
-				if (path) dirtyPaths.push(path);
-			} else if (entry.startsWith("u ")) {
-				const path = nthSpaceTail(entry, 10);
-				if (path) dirtyPaths.push(path);
-			}
-		}
-		const commit = oid && oid !== "(initial)" && /^[a-f0-9]{40,64}$/.test(oid) ? oid : undefined;
-		const branch =
-			head && head !== "(detached)" ? head.slice(0, 160) : commit ? "Detached HEAD" : "No Git repository";
-		const clean = statusEntries.length === 0;
-		const statusDigest = createHash("sha256").update(statusEntries.join("\0")).digest("hex");
-		let dirtyStamp: string | undefined = clean ? "" : undefined;
-		if (!clean && isRepoRoot && !hasUntrackedDir && dirtyPaths.length <= 256) {
-			dirtyStamp = await statPathDigest(root, [...new Set(dirtyPaths)].sort(), "dirty", signal);
-		}
-		return { kind: "git", commit, branch, clean, statusDigest, dirtyStamp };
-	} catch (error) {
-		if (signal?.aborted) throw error;
-		return undefined;
-	}
-}
-
 async function probeFilesystem(
 	root: string,
 	workspace: ThreatModelWorkspace,
+	git: GitHead | undefined,
 	signal?: AbortSignal,
 ): Promise<RepoProbe | undefined> {
 	try {
@@ -1417,7 +1370,7 @@ async function probeFilesystem(
 		if (paths.size > 20_000) return undefined;
 		const sorted = [...paths].sort();
 		const digest = await statPathDigest(root, sorted, `fs\0${topNames.join("\0")}`, signal);
-		return { kind: "fs", digest };
+		return { digest, git };
 	} catch (error) {
 		if (signal?.aborted) throw error;
 		return undefined;
