@@ -161,7 +161,9 @@ Resource paths in user settings resolve from the agent directory. Paths in proje
 
 Resource arrays support glob exclusions with `!pattern`, exact inclusion with `+path`, and exact exclusion with `-path`. Pi loads resources listed in both user-level and project settings.
 
-The built-in extensions are named `builtin:mcp`, `builtin:llama.cpp`, `builtin:codemode`, and `builtin:tool-search` in `extensions`. They load by default; `-builtin:mcp` disables one. A `+builtin:<name>` or `-builtin:<name>` entry in project settings overrides the user setting. `pi config` lists them under Built-in. `--no-extensions` disables them too, and `-e builtin:<name>` loads one explicitly.
+The built-in extensions are named `builtin:mcp`, `builtin:llama.cpp`, `builtin:data-flow`, `builtin:threat-model`, `builtin:codemode`, and `builtin:tool-search` in `extensions`. They load by default; `-builtin:mcp` disables one. A `+builtin:<name>` or `-builtin:<name>` entry in project settings overrides the user setting. `pi config` lists them under Built-in. `--no-extensions` disables them too, and `-e builtin:<name>` loads one explicitly. For one run, `--no-mcp`, `--no-data-flow`, and `--no-threat-model` disable the named built-in even when settings or `-e` enable it.
+
+`--analysis-mode` ignores these settings: it loads only `builtin:threat-model`, even when `extensions` disables it, and exits with an error when combined with `--no-threat-model`. It also ignores project settings and all other resource settings for the run. See [Analysis mode](security.md#analysis-mode).
 
 ## Updates, telemetry, and warnings
 

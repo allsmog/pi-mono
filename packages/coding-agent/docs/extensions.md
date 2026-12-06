@@ -2888,6 +2888,22 @@ if (confirmed) {
 
 See [examples/extensions/timed-confirm.ts](../examples/extensions/timed-confirm.ts) for complete examples.
 
+### Display streams
+
+`ctx.ui.openDisplayStream()` adds a display-only block to the interactive chat: streamed Markdown and tool-style status rows that are not written to the session and never reach the model. Use it for progress from work that runs outside the agent loop.
+
+The method is optional. Print, JSON, and RPC modes leave it out, and a host that builds its own `ExtensionUIContext` through the SDK may omit it too, so call it with `?.` and handle `undefined`. It also returns `undefined` outside interactive mode, after the extension context goes stale, or when `signal` is already aborted.
+
+```typescript
+const stream = ctx.ui.openDisplayStream?.({ label: "Indexing", signal });
+stream?.appendText("Scanning **src/**\n");
+const row = stream?.startTool("read files");
+row?.finish({ ok: true, summary: "42 files" });
+stream?.finish();  // stop accepting updates and keep the block visible
+```
+
+`appendText()` continues the current Markdown segment; `startTool()` adds a row and starts a new segment on the next append. Terminal control characters are removed from all text. Aborting `signal`, `dispose()`, or leaving the session (`/new`, `/resume`, `/fork`, `/reload`) removes the block. When the chat is rebuilt in place (compaction, `/tree` navigation, display settings), finished blocks are removed and open blocks move below the rebuilt chat and keep updating. Save anything the user needs later as a session message, for example with `pi.sendMessage()`.
+
 ### Widgets, Status, and Footer
 
 ```typescript

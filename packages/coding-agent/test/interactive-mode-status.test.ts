@@ -19,7 +19,11 @@ import { VirtualTerminal } from "../../tui/test/virtual-terminal.ts";
 import { generateBranchSummary } from "../src/core/compaction/branch-summarization.ts";
 import { generateSummary } from "../src/core/compaction/compaction.ts";
 import { emitSessionShutdownEvent } from "../src/core/extensions/runner.ts";
-import type { AutocompleteProviderFactory, ExtensionUIContext } from "../src/core/extensions/types.ts";
+import type {
+	AutocompleteProviderFactory,
+	ExtensionDisplayStream,
+	ExtensionUIContext,
+} from "../src/core/extensions/types.ts";
 import { KeybindingsManager } from "../src/core/keybindings.ts";
 import { SessionManager, sessionEntryToContextMessages } from "../src/core/session-manager.ts";
 import type { QuietStartup } from "../src/core/settings-manager.ts";
@@ -92,6 +96,13 @@ function normalizeRenderedOutput(container: Container, width = 220): string {
 		.trim();
 }
 
+/** Open a display stream that the interactive host must provide. */
+function openStream(ui: ExtensionUIContext, options: { label: string; signal?: AbortSignal }): ExtensionDisplayStream {
+	const stream = ui.openDisplayStream?.(options);
+	if (!stream) throw new Error(`Display stream "${options.label}" was not opened`);
+	return stream;
+}
+
 describe("InteractiveMode display streams", () => {
 	beforeAll(() => initTheme("dark"));
 
@@ -117,7 +128,7 @@ describe("InteractiveMode display streams", () => {
 		const { ui, context } = fixture();
 		const { chatContainer } = context;
 		chatContainer.addChild(new TestFocusableComponent("BEFORE"));
-		const stream = ui.openDisplayStream({ label: "Display" })!;
+		const stream = openStream(ui, { label: "Display" });
 		stream.appendText("# Exact hea");
 		stream.appendText("ding\n\n```text\n  FIRST_LINE\n  SECOND_LINE\n```\n\n");
 		stream.appendText(Array.from({ length: 100 }, (_, i) => `long stream marker ${i}\n\n`).join(""));
@@ -165,24 +176,44 @@ describe("InteractiveMode display streams", () => {
 		expect(normalizeRenderedOutput(chatContainer)).toBe("BEFORE\nAFTER");
 	});
 
-	test("drops aborted or rebuilt display blocks and ignores late writes", () => {
+	test("drops aborted and finished blocks on rebuild, and re-attaches open ones so later updates stay visible", () => {
 		const { ui, context, rebuild } = fixture();
 		const controller = new AbortController();
-		const stream = ui.openDisplayStream({ label: "Abort", signal: controller.signal })!;
+		const stream = openStream(ui, { label: "Abort", signal: controller.signal });
 		stream.appendText("output");
 		stream.finish();
-		const active = ui.openDisplayStream({ label: "Rebuild" })!;
+		const finished = openStream(ui, { label: "Finished" });
+		finished.appendText("FINISHED_OUTPUT");
+		finished.finish();
+		const active = openStream(ui, { label: "Rebuild" });
 		const tool = active.startTool("Pending");
 		controller.abort();
-		expect(ui.openDisplayStream({ label: "Already aborted", signal: controller.signal })).toBeUndefined();
+		expect(ui.openDisplayStream?.({ label: "Already aborted", signal: controller.signal })).toBeUndefined();
 		expect(normalizeRenderedOutput(context.chatContainer)).toContain("Rebuild");
 		expect(normalizeRenderedOutput(context.chatContainer)).not.toContain("Abort");
+		context.renderSessionEntries.mockImplementation(() => {
+			context.chatContainer.addChild(new TestFocusableComponent("SESSION_ENTRY"));
+		});
 		rebuild();
-		tool.finish({ summary: "LATE", ok: true });
-		active.appendText("LATE");
+		tool.finish({ summary: "LATE_TOOL_RESULT", ok: true });
+		active.appendText("LATE_TEXT");
+		active.finish();
+		const output = normalizeRenderedOutput(context.chatContainer);
+		expect(output).toMatch(/^SESSION_ENTRY\n[\s\S]*Rebuild[\s\S]*Pending — LATE_TOOL_RESULT[\s\S]*LATE_TEXT$/);
+		expect(output).not.toMatch(/Abort|FINISHED_OUTPUT/);
+		rebuild();
+		expect(normalizeRenderedOutput(context.chatContainer)).toBe("SESSION_ENTRY");
+		openStream(ui, { label: "New block" }).finish();
+		expect(normalizeRenderedOutput(context.chatContainer)).toMatch(/^SESSION_ENTRY\n\n\s*New block$/);
+	});
+
+	test("a block disposed while the chat is rebuilt is not re-attached", () => {
+		const { ui, context, rebuild } = fixture();
+		const stream = openStream(ui, { label: "Disposed during rebuild" });
+		context.renderSessionEntries.mockImplementation(() => stream.dispose());
+		rebuild();
+		stream.appendText("LATE");
 		expect(context.chatContainer.children).toHaveLength(0);
-		ui.openDisplayStream({ label: "New block" })!.finish();
-		expect(normalizeRenderedOutput(context.chatContainer)).toBe("New block");
 	});
 
 	test.each([
@@ -252,14 +283,14 @@ describe("InteractiveMode display streams", () => {
 				extensionFactories: [
 					(pi) => {
 						pi.on("session_shutdown", (_event, ctx) => {
-							const stream = ctx.ui.openDisplayStream({ label: "Shutdown block" });
+							const stream = ctx.ui.openDisplayStream?.({ label: "Shutdown block" });
 							stream?.appendText("Shutdown output");
 							stream?.finish();
 							openedDuringShutdown(output());
 						});
 						pi.on("session_start", (event, ctx) => {
 							if (event.reason !== "reload") return;
-							ctx.ui.openDisplayStream({ label: "Replacement block" })?.finish();
+							ctx.ui.openDisplayStream?.({ label: "Replacement block" })?.finish();
 							startedAfterReload();
 						});
 					},
@@ -276,7 +307,7 @@ describe("InteractiveMode display streams", () => {
 			try {
 				await harness.session.bindExtensions({ uiContext: ui, mode: "tui" });
 				const oldUI = harness.session.extensionRunner.getUIContext();
-				oldUI.openDisplayStream({ label: "Original block" })!.finish();
+				openStream(oldUI, { label: "Original block" }).finish();
 				const reload = harness.session.reload();
 				const result = reload.then(
 					() => undefined,
@@ -286,7 +317,7 @@ describe("InteractiveMode display streams", () => {
 					const pendingOutput = await Promise.race([atResourceReload.promise, result]);
 					expect(openedDuringShutdown).toHaveBeenCalledExactlyOnceWith(expect.stringContaining("Shutdown output"));
 					expect(pendingOutput).toBe("");
-					expect(oldUI.openDisplayStream({ label: "Stale block" })).toBeUndefined();
+					expect(oldUI.openDisplayStream?.({ label: "Stale block" })).toBeUndefined();
 				} finally {
 					releaseReload.resolve();
 					await result;
@@ -321,7 +352,7 @@ describe("InteractiveMode display streams", () => {
 					pi.on("session_before_tree", () => (cancel ? { cancel: true } : undefined));
 					pi.on("session_tree", (event, ctx) => {
 						destinationReached(event.newLeafId, output());
-						ctx.ui.openDisplayStream({ label: "Destination block" })?.finish();
+						ctx.ui.openDisplayStream?.({ label: "Destination block" })?.finish();
 					});
 				},
 			],
@@ -359,7 +390,7 @@ describe("InteractiveMode display streams", () => {
 			const target = harness.sessionManager.appendMessage(userMsg("Destination draft"));
 			const oldLeaf = harness.sessionManager.appendMessage(userMsg("Current message"));
 			await bind.call(host);
-			harness.session.extensionRunner.getUIContext().openDisplayStream({ label: "Original block" })!.finish();
+			openStream(harness.session.extensionRunner.getUIContext(), { label: "Original block" }).finish();
 			showTree.call(host, target);
 			expect(selector).toHaveBeenCalledOnce();
 			selector.mock.calls[0][0].handleInput("\r");
@@ -2715,10 +2746,14 @@ describe("Threat model host in interactive mode", () => {
 			const conversation = "Review the local notebook architecture.";
 			const annotation = "Ordinary extension context about the notebook.";
 			session.appendMessage({ role: "user", content: conversation, timestamp: 1 });
-			session.appendCustomMessageEntry(receipt.customType, receipt.content, receipt.display);
+			session.appendCustomEntry(receipt.customType, { content: receipt.content });
 			session.appendCustomMessageEntry("notes-context", annotation, true);
 			const entries = session.getBranch();
-			expect(entries[1]).toMatchObject({ type: "custom_message", ...receipt });
+			expect(entries[1]).toMatchObject({
+				type: "custom",
+				customType: receipt.customType,
+				data: { content: receipt.content },
+			});
 			const faux = registerFauxProvider();
 			const streamFn = vi.fn<StreamFn>((model, _context) => {
 				const response = {

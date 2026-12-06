@@ -477,20 +477,42 @@ function cleanDisplayText(text: string): string {
 		.replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/g, "");
 }
 
-function disposeDisplayStreams(streams?: Set<ExtensionDisplayStream>): void {
-	if (!streams) return;
-	for (const stream of streams) stream.dispose();
+/** The chat block of an extension display stream, and whether the stream still accepts updates. */
+interface DisplayStreamBlock {
+	container: Container;
+	isOpen(): boolean;
 }
 
-function clearChat(chat: Container, streams?: Set<ExtensionDisplayStream>): void {
-	disposeDisplayStreams(streams);
+function disposeDisplayStreams(streams?: Map<ExtensionDisplayStream, DisplayStreamBlock>): void {
+	if (!streams) return;
+	for (const stream of streams.keys()) stream.dispose();
+}
+
+/**
+ * Clear the chat and render it again. Finished display blocks are not part of the session and go with the old
+ * chat; open ones are re-attached below the re-rendered entries so later updates stay visible.
+ */
+function rebuildChat(
+	chat: Container,
+	streams: Map<ExtensionDisplayStream, DisplayStreamBlock> | undefined,
+	render: () => void,
+): void {
+	const open: Array<[ExtensionDisplayStream, Container]> = [];
+	for (const [stream, block] of streams ?? []) {
+		if (block.isOpen()) open.push([stream, block.container]);
+		else stream.dispose();
+	}
 	chat.clear();
+	render();
+	for (const [stream, container] of open) {
+		if (streams?.has(stream)) chat.addChild(container);
+	}
 }
 
 const noOpDisplayTool: ExtensionDisplayTool = { finish: () => {} };
 
 export class InteractiveMode {
-	private extensionDisplayStreams?: Set<ExtensionDisplayStream>;
+	private extensionDisplayStreams?: Map<ExtensionDisplayStream, DisplayStreamBlock>;
 	private runtimeHost: AgentSessionRuntime;
 	private renderer: TuiMainScreen | TuiAltScreen;
 	private ui: TUI;
@@ -2171,8 +2193,7 @@ export class InteractiveMode {
 				},
 			},
 			onTreeCommit: () => {
-				clearChat(this.chatContainer, this.extensionDisplayStreams);
-				this.renderInitialMessages();
+				rebuildChat(this.chatContainer, this.extensionDisplayStreams, () => this.renderInitialMessages());
 				this.ui.requestRender();
 			},
 			shutdownHandler: () => {
@@ -2372,14 +2393,13 @@ export class InteractiveMode {
 
 	private renderCurrentSessionState(): void {
 		this.loadedResourcesContainer.clear();
-		clearChat(this.chatContainer, this.extensionDisplayStreams);
 		this.pendingMessagesContainer.clear();
 		this.pendingBashComponents = [];
 		this.compactionQueuedMessages = [];
 		this.streamingComponent = undefined;
 		this.streamingMessage = undefined;
 		this.pendingTools.clear();
-		this.renderInitialMessages();
+		rebuildChat(this.chatContainer, this.extensionDisplayStreams, () => this.renderInitialMessages());
 	}
 
 	/**
@@ -2812,17 +2832,19 @@ export class InteractiveMode {
 	private openExtensionDisplayStream({
 		label,
 		signal,
-	}: Parameters<ExtensionUIContext["openDisplayStream"]>[0]): ExtensionDisplayStream | undefined {
+	}: Parameters<NonNullable<ExtensionUIContext["openDisplayStream"]>>[0]): ExtensionDisplayStream | undefined {
 		if (!this.isInitialized || this.isShuttingDown || signal?.aborted) return undefined;
 
-		const streams = this.extensionDisplayStreams ?? new Set<ExtensionDisplayStream>();
+		const streams = this.extensionDisplayStreams ?? new Map<ExtensionDisplayStream, DisplayStreamBlock>();
 		this.extensionDisplayStreams = streams;
 		const block = new Container();
 		const padding = this.outputPad;
 		const heading = cleanDisplayText(label);
 		block.addChild(new Spacer(1));
 		block.addChild(new ThemedText(() => theme.fg("accent", theme.bold(heading)), padding, 0));
-		let segment: { text: string; component: Markdown } | undefined;
+		// `cleaned` holds complete lines; `pending` is the raw text after the last newline. Terminal control
+		// sequences never span a newline, so only the open line is cleaned again when a chunk arrives.
+		let segment: { cleaned: string; pending: string; component: Markdown } | undefined;
 		let state: "open" | "finished" | "disposed" = "open";
 		const canUpdate = () => state === "open" && !signal?.aborted && !this.isShuttingDown;
 		const stream: ExtensionDisplayStream = {
@@ -2830,12 +2852,17 @@ export class InteractiveMode {
 				if (!canUpdate() || !delta) return;
 				if (!segment) {
 					const component = new Markdown("", padding, 0, this.getMarkdownThemeWithSettings());
-					segment = { component, text: "" };
+					segment = { component, cleaned: "", pending: "" };
 					block.addChild(component);
 				}
-				// Keep the original segment so syntax and control sequences split across chunks are handled together.
-				segment.text += delta;
-				segment.component.setText(cleanDisplayText(segment.text));
+				segment.pending += delta;
+				const lineEnd = segment.pending.lastIndexOf("\n");
+				if (lineEnd >= 0) {
+					segment.cleaned += cleanDisplayText(segment.pending.slice(0, lineEnd + 1));
+					segment.pending = segment.pending.slice(lineEnd + 1);
+				}
+				// Markdown is parsed again on render, which the TUI coalesces across chunks.
+				segment.component.setText(segment.cleaned + cleanDisplayText(segment.pending));
 				this.ui.requestRender();
 			},
 			startTool: (toolLabel) => {
@@ -2889,7 +2916,7 @@ export class InteractiveMode {
 				if (!this.isShuttingDown) this.ui.requestRender();
 			},
 		};
-		streams.add(stream);
+		streams.set(stream, { container: block, isOpen: () => state === "open" });
 		this.chatContainer.addChild(block);
 		signal?.addEventListener("abort", stream.dispose, { once: true });
 		this.ui.requestRender();
@@ -3715,23 +3742,31 @@ export class InteractiveMode {
 				} else if (event.entry.type === "compaction") {
 					const entries = this.sessionManager.buildContextEntries();
 					if (entries[0]?.id !== event.entry.id) break;
-					clearChat(this.chatContainer, this.extensionDisplayStreams);
+					const entry = event.entry;
 					const branch = this.sessionManager.getBranch();
-					const compactionIndex = branch.findIndex((entry) => entry.id === event.entry.id);
-					const entriesAfterCompaction = new Set(branch.slice(compactionIndex + 1).map((entry) => entry.id));
-					const retainedEntries = entries.slice(1);
-					this.renderSessionEntries(retainedEntries.filter((entry) => !entriesAfterCompaction.has(entry.id)));
-					this.addMessageToChat(
-						createCompactionSummaryMessage(event.entry.summary, event.entry.tokensBefore, event.entry.timestamp),
+					const compactionIndex = branch.findIndex((branchEntry) => branchEntry.id === entry.id);
+					const entriesAfterCompaction = new Set(
+						branch.slice(compactionIndex + 1).map((branchEntry) => branchEntry.id),
 					);
-					if (event.entry.usage) {
-						this.addCompactionCostNotice({
-							type: "compaction_cost",
-							kind: "compaction",
-							usage: event.entry.usage,
-						});
-					}
-					this.renderSessionEntries(retainedEntries.filter((entry) => entriesAfterCompaction.has(entry.id)));
+					const retainedEntries = entries.slice(1);
+					rebuildChat(this.chatContainer, this.extensionDisplayStreams, () => {
+						this.renderSessionEntries(
+							retainedEntries.filter((retained) => !entriesAfterCompaction.has(retained.id)),
+						);
+						this.addMessageToChat(
+							createCompactionSummaryMessage(entry.summary, entry.tokensBefore, entry.timestamp),
+						);
+						if (entry.usage) {
+							this.addCompactionCostNotice({
+								type: "compaction_cost",
+								kind: "compaction",
+								usage: entry.usage,
+							});
+						}
+						this.renderSessionEntries(
+							retainedEntries.filter((retained) => entriesAfterCompaction.has(retained.id)),
+						);
+					});
 					for (const entryId of entriesAfterCompaction) this.entriesRenderedByBoundaryCompaction.add(entryId);
 					this.footer.invalidate();
 					this.ui.requestRender();
@@ -3964,23 +3999,21 @@ export class InteractiveMode {
 					if (entries[0]?.type !== "compaction") {
 						throw new Error("Completed compaction is missing from the session context");
 					}
-					clearChat(this.chatContainer, this.extensionDisplayStreams);
-					// The latest compaction is prepended for model context; append it below at its chronological position.
-					this.renderSessionEntries(entries.slice(1));
-					this.addMessageToChat(
-						createCompactionSummaryMessage(
-							event.result.summary,
-							event.result.tokensBefore,
-							new Date().toISOString(),
-						),
-					);
-					if (event.result.usage) {
-						this.addCompactionCostNotice({
-							type: "compaction_cost",
-							kind: "compaction",
-							usage: event.result.usage,
-						});
-					}
+					const result = event.result;
+					rebuildChat(this.chatContainer, this.extensionDisplayStreams, () => {
+						// The latest compaction is prepended for model context; append it below at its chronological position.
+						this.renderSessionEntries(entries.slice(1));
+						this.addMessageToChat(
+							createCompactionSummaryMessage(result.summary, result.tokensBefore, new Date().toISOString()),
+						);
+						if (result.usage) {
+							this.addCompactionCostNotice({
+								type: "compaction_cost",
+								kind: "compaction",
+								usage: result.usage,
+							});
+						}
+					});
 					this.footer.invalidate();
 				} else if (event.errorMessage) {
 					if (event.reason === "manual") {
@@ -4569,8 +4602,9 @@ export class InteractiveMode {
 	}
 
 	private rebuildChatFromMessages(): void {
-		clearChat(this.chatContainer, this.extensionDisplayStreams);
-		this.renderSessionEntries(this.sessionManager.buildContextEntries());
+		rebuildChat(this.chatContainer, this.extensionDisplayStreams, () =>
+			this.renderSessionEntries(this.sessionManager.buildContextEntries()),
+		);
 	}
 
 	// =========================================================================

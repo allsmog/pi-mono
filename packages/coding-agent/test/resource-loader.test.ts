@@ -78,6 +78,54 @@ describe("DefaultResourceLoader", () => {
 			expect(loader.getSystemPrompt()).toBeUndefined();
 		});
 
+		it("rejects analysis mode when the threat-model built-in is disabled", () => {
+			const options = {
+				cwd,
+				agentDir,
+				analysisMode: true,
+				extensionFactories: [{ builtin: true as const, name: "threat-model", factory: vi.fn() }],
+			};
+			expect(() => new DefaultResourceLoader({ ...options, disabledBuiltinExtensions: ["threat-model"] })).toThrow(
+				"Analysis mode needs the built-in threat-model extension, but it is disabled.",
+			);
+			expect(() => new DefaultResourceLoader({ ...options, disabledBuiltinExtensions: ["mcp"] })).not.toThrow();
+		});
+
+		it("loads the threat-model built-in in analysis mode even when user settings disable it", async () => {
+			writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ extensions: ["-builtin:threat-model"] }));
+			const threatModel = vi.fn();
+			const loader = new DefaultResourceLoader({
+				cwd,
+				agentDir,
+				analysisMode: true,
+				extensionFactories: [{ builtin: true, name: "threat-model", factory: threatModel }],
+			});
+			await loader.reload();
+
+			expect(loader.getExtensions().extensions.map((extension) => extension.path)).toEqual(["builtin:threat-model"]);
+			expect(threatModel).toHaveBeenCalledOnce();
+		});
+
+		it("disables the data-flow and threat-model built-ins by settings or disabledBuiltinExtensions", async () => {
+			const loaded: string[] = [];
+			const extensionFactories = ["data-flow", "threat-model", "mcp"].map((name) => ({
+				name,
+				builtin: true as const,
+				factory: () => void loaded.push(name),
+			}));
+			writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ extensions: ["-builtin:data-flow"] }));
+			const loader = new DefaultResourceLoader({
+				cwd,
+				agentDir,
+				disabledBuiltinExtensions: ["threat-model"],
+				extensionFactories,
+			});
+			await loader.reload();
+
+			expect(loader.getExtensions().extensions.map((extension) => extension.path)).toEqual(["builtin:mcp"]);
+			expect(loaded).toEqual(["mcp"]);
+		});
+
 		it("should not treat a project manifest as the owner of a project extension", async () => {
 			const extensionsDir = join(cwd, ".pi", "extensions");
 			mkdirSync(extensionsDir, { recursive: true });
@@ -654,9 +702,10 @@ Project skill content`,
 			await loader.reload();
 
 			expect(loader.getSystemPrompt()).toBe("Global system prompt.");
-			expect(loader.getAgentsFiles().agentsFiles).toEqual([
-				{ path: join(agentDir, "AGENTS.md"), content: "Global instructions" },
-			]);
+			expect(loader.getAgentsFiles().agentsFiles.some((file) => file.path === join(agentDir, "AGENTS.md"))).toBe(
+				true,
+			);
+			expect(loader.getAgentsFiles().agentsFiles.some((file) => file.path === join(cwd, "AGENTS.md"))).toBe(true);
 			expect(loader.getExtensions().extensions).toHaveLength(0);
 			expect(loader.getExtensions().errors).toEqual([]);
 			expect(loader.getSkills().skills.some((skill) => skill.name === "project-skill")).toBe(false);

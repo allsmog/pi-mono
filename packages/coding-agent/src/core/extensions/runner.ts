@@ -329,7 +329,6 @@ export async function emitProjectTrustEvent(
 }
 
 const noOpUIContext: ExtensionUIContext = {
-	openDisplayStream: () => undefined,
 	select: async () => undefined,
 	confirm: async () => false,
 	input: async () => undefined,
@@ -583,12 +582,18 @@ export class ExtensionRunner {
 	private wrapUIPromptContext(ui: ExtensionUIContext): ExtensionUIContext {
 		return {
 			...ui,
-			openDisplayStream: ({ label, signal }) => {
-				if (this.staleMessage || this.mode !== "tui") return undefined;
-				const lifetime = this.displayStreamLifetime.signal;
-				// Give each block its own signal so disposal can detach its listener independently.
-				return ui.openDisplayStream({ label, signal: AbortSignal.any(signal ? [lifetime, signal] : [lifetime]) });
-			},
+			// Hosts without a chat view may omit display streams; keep the member absent so extensions can detect it.
+			openDisplayStream: ui.openDisplayStream
+				? ({ label, signal }) => {
+						if (this.staleMessage || this.mode !== "tui") return undefined;
+						const lifetime = this.displayStreamLifetime.signal;
+						// Give each block its own signal so disposal can detach its listener independently.
+						return ui.openDisplayStream?.({
+							label,
+							signal: AbortSignal.any(signal ? [lifetime, signal] : [lifetime]),
+						});
+					}
+				: undefined,
 			select: (title, options, opts) => this.withUIPrompt("select", title, () => ui.select(title, options, opts)),
 			confirm: (title, message, opts) => this.withUIPrompt("confirm", title, () => ui.confirm(title, message, opts)),
 			input: (title, placeholder, opts) =>

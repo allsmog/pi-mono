@@ -54,7 +54,7 @@ Granting project trust allows Pi to load:
 
 Declining project trust skips those protected resources, except for the initial `sessionDir` lookup described above.
 
-Context files such as `AGENTS.override.md`, `AGENTS.md`, and `CLAUDE.md` load regardless of project trust unless you disable context loading. Treat instructions in a folder as untrusted input even when you decline project trust.
+Context files such as `AGENTS.override.md`, `AGENTS.md`, and `CLAUDE.md` load regardless of project trust unless you disable context loading (`--no-context-files`) or run in [analysis mode](#analysis-mode). Treat instructions in a folder as untrusted input even when you decline project trust.
 
 ### How Pi chooses a trust decision
 
@@ -80,6 +80,22 @@ Print, JSON, and RPC modes cannot show the built-in trust prompt. If no command-
 - `defaultProjectTrust: "ask"` or `"never"` skips them.
 
 Use `--approve` or `--no-approve` when an automated run needs an explicit one-time decision.
+
+<a id="analysis-mode"></a>
+
+### Analysis mode
+
+`pi --analysis-mode` runs the built-in `threat-model` extension against a folder you do not want to trust. For that run, Pi:
+
+- treats the project as untrusted, even with `--approve` or a saved decision, and does not change the saved decision. Project settings, including `sessionDir`, and every resource listed in [Resources protected by project trust](#resources-protected-by-project-trust) stay unloaded.
+- skips startup migrations, including those that rewrite project-local files, and first-time setup.
+- loads no context files (user-level or project `AGENTS.md`/`CLAUDE.md`), no `SYSTEM.md` or `APPEND_SYSTEM.md`, and ignores `--system-prompt` and `--append-system-prompt`.
+- loads no packages, no user-level or project extensions, no `-e`, `--skill`, `--prompt-template`, or `--theme` paths, and no SDK `extensionFactories`. Extensions cannot add resources through `resources_discover`.
+- loads only the built-in `threat-model` extension. Other built-ins, including MCP, codemode, tool search, and data-flow, stay off. A user `extensions` setting such as `-builtin:threat-model` does not apply, but `--no-threat-model` makes Pi exit with an error.
+- disables all built-in tools (`read`, `bash`, `edit`, `write`, and the rest) and ignores `--tools`. Only tools registered by the threat-model extension remain; `--no-tools` removes those too.
+- refuses the `auth`, `config`, `install`, `list`, `mcp`, `remove`, `uninstall`, and `update` commands.
+
+User-level settings, credentials, model configuration, and session storage still apply, and the selected model provider still receives the analysis prompts and the source excerpts the extension reads. Analysis mode limits what Pi loads from the folder; it is not a sandbox. Combine it with an [isolated environment](#choose-how-to-run-pi) when the folder may be hostile.
 
 ## Reduce impact and improve recovery
 

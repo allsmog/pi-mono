@@ -361,6 +361,15 @@ describe("parseArgs", () => {
 		});
 	});
 
+	describe("built-in extension switches", () => {
+		test("parses --no-data-flow and --no-threat-model", () => {
+			const result = parseArgs(["--no-data-flow", "--no-threat-model"]);
+			expect(result.noDataFlow).toBe(true);
+			expect(result.noThreatModel).toBe(true);
+			expect(result.unknownFlags.size).toBe(0);
+		});
+	});
+
 	describe("--analysis-mode flag", () => {
 		test("parses --analysis-mode as a built-in option", () => {
 			const result = parseArgs(["--analysis-mode", "review"]);

@@ -262,17 +262,19 @@ function findShadowedContextFile(cwd: string): string | undefined {
 export function loadProjectContextFiles(options: {
 	cwd: string;
 	agentDir: string;
-	projectTrusted?: boolean;
 }): Array<{ path: string; content: string }> {
+	const resolvedCwd = resolvePath(options.cwd);
 	const resolvedAgentDir = resolvePath(options.agentDir);
 
 	const contextFiles: Array<{ path: string; content: string }> = [];
-	const globalContext = loadContextFileFromDir(resolvedAgentDir);
-	if (globalContext) contextFiles.push(globalContext);
-	if (options.projectTrusted === false) return contextFiles;
+	const seenPaths = new Set<string>();
 
-	const resolvedCwd = resolvePath(options.cwd);
-	const seenPaths = new Set(contextFiles.map((file) => file.path));
+	const globalContext = loadContextFileFromDir(resolvedAgentDir);
+	if (globalContext) {
+		contextFiles.push(globalContext);
+		seenPaths.add(globalContext.path);
+	}
+
 	const ancestorContextFiles: Array<{ path: string; content: string }> = [];
 
 	const shadowedContextFile = findShadowedContextFile(resolvedCwd);
@@ -315,7 +317,10 @@ export interface DefaultResourceLoaderOptions {
 	additionalPromptTemplatePaths?: string[];
 	additionalThemePaths?: string[];
 	extensionFactories?: InlineExtension[];
-	/** Skip resource discovery and load only the host's threat-model built-in, when registered. */
+	/**
+	 * Skip resource discovery and load only the host's threat-model built-in, when registered. Throws when
+	 * `disabledBuiltinExtensions` contains `threat-model`. Settings that disable built-ins do not apply.
+	 */
 	analysisMode?: boolean;
 	noExtensions?: boolean;
 	/** Built-in extensions not to load, by name (such as `mcp`), even when settings or `-e` enable them. */
@@ -432,6 +437,9 @@ export class DefaultResourceLoader implements ResourceLoader {
 		this.analysisMode = options.analysisMode ?? false;
 		this.noExtensions = options.noExtensions ?? false;
 		this.disabledBuiltinExtensions = new Set(options.disabledBuiltinExtensions);
+		if (this.analysisMode && this.disabledBuiltinExtensions.has("threat-model")) {
+			throw new Error("Analysis mode needs the built-in threat-model extension, but it is disabled.");
+		}
 		this.noSkills = options.noSkills ?? false;
 		this.noPromptTemplates = options.noPromptTemplates ?? false;
 		this.noThemes = options.noThemes ?? false;
@@ -708,7 +716,6 @@ export class DefaultResourceLoader implements ResourceLoader {
 				: loadProjectContextFiles({
 						cwd: this.cwd,
 						agentDir: this.agentDir,
-						projectTrusted: this.settingsManager.isProjectTrusted(),
 					}),
 		};
 		const resolvedAgentsFiles = this.agentsFilesOverride ? this.agentsFilesOverride(agentsFiles) : agentsFiles;

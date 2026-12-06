@@ -627,6 +627,13 @@ export async function main(args: string[], options?: MainOptions) {
 		process.exitCode = 1;
 		return;
 	}
+	if (parsed.analysisMode && parsed.noThreatModel) {
+		console.error(
+			chalk.red("Error: --analysis-mode needs the built-in threat-model extension; remove --no-threat-model."),
+		);
+		process.exitCode = 1;
+		return;
+	}
 	const offlineMode = args.includes("--offline") || isTruthyEnvFlag(process.env.PI_OFFLINE);
 	if (offlineMode) {
 		process.env.PI_OFFLINE = "1";
@@ -875,7 +882,11 @@ export async function main(args: string[], options?: MainOptions) {
 				additionalPromptTemplatePaths: resolvedPromptTemplatePaths,
 				additionalThemePaths: resolvedThemePaths,
 				noExtensions: parsed.noExtensions,
-				disabledBuiltinExtensions: parsed.noMcp ? ["mcp"] : undefined,
+				disabledBuiltinExtensions: [
+					...(parsed.noMcp ? ["mcp"] : []),
+					...(parsed.noDataFlow ? ["data-flow"] : []),
+					...(parsed.noThreatModel ? ["threat-model"] : []),
+				],
 				noSkills: parsed.noSkills,
 				noPromptTemplates: parsed.noPromptTemplates,
 				noThemes: parsed.noThemes,

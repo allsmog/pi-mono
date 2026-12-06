@@ -193,3 +193,35 @@ Used inside the scoped models selector (opened via `/scoped-models`).
 | `app.models.toggleProvider` | `ctrl+p` | Toggle all models for the current provider |
 | `app.models.reorderUp` | `alt+up` | Move the selected model up in the cycle order |
 | `app.models.reorderDown` | `alt+down` | Move the selected model down in the cycle order |
+
+### Threat Model Workbench
+
+Used inside the `/threat-model` workbench of the built-in `threat-model` extension. These keys apply only while the workbench is open.
+
+| Keybinding id | Default | Description |
+|--------|---------|-------------|
+| `app.threatModel.triage` | `0` | Show triage |
+| `app.threatModel.jump` | `:` | Jump to a record or view |
+| `app.threatModel.scopes` | `1` | Show scopes |
+| `app.threatModel.dfd` | `2` | Show data flows |
+| `app.threatModel.scenarios` | `3` | Show scenarios |
+| `app.threatModel.mitigations` | `4` | Show mitigations |
+| `app.threatModel.decisions` | `5` | Show decisions |
+| `app.threatModel.prevView` | `shift+tab`, `[` | Previous view |
+| `app.threatModel.nextView` | `tab`, `]` | Next view |
+| `app.threatModel.rowUp` | `k` | Previous record |
+| `app.threatModel.rowDown` | `j` | Next record |
+| `app.threatModel.back` | `backspace` | Back to parent or overview |
+| `app.threatModel.search` | `/` | Search records |
+| `app.threatModel.facet` | `f` | Cycle record filters |
+| `app.threatModel.clearFacet` | `shift+f` | Clear record filter |
+| `app.threatModel.mode` | `m` | Change diagram mode |
+| `app.threatModel.help` | `?` | Show keyboard help |
+| `app.threatModel.ask` | `a` | Draft a chat question about the selected item |
+| `app.threatModel.exportHtml` | `o` | Export HTML to private Pi storage |
+| `app.threatModel.contest` | `c` | Contest selected item |
+| `app.threatModel.regenerate` | `r` | Regenerate |
+| `app.threatModel.panUp` | `alt+up` | Scroll diagram up |
+| `app.threatModel.panDown` | `alt+down` | Scroll diagram down |
+| `app.threatModel.panLeft` | `alt+left`, `ctrl+left` | Pan diagram left |
+| `app.threatModel.panRight` | `alt+right`, `ctrl+right` | Pan diagram right |

@@ -36,6 +36,8 @@ export interface Args {
 	extensions?: string[];
 	noExtensions?: boolean;
 	noMcp?: boolean;
+	noDataFlow?: boolean;
+	noThreatModel?: boolean;
 	print?: boolean;
 	export?: string;
 	noSkills?: boolean;
@@ -191,6 +193,10 @@ export function parseArgs(args: string[]): Args {
 			result.noExtensions = true;
 		} else if (arg === "--no-mcp") {
 			result.noMcp = true;
+		} else if (arg === "--no-data-flow") {
+			result.noDataFlow = true;
+		} else if (arg === "--no-threat-model") {
+			result.noThreatModel = true;
 		} else if (arg === "--skill" && i + 1 < args.length) {
 			result.skills = result.skills ?? [];
 			result.skills.push(args[++i]);
@@ -298,7 +304,10 @@ ${chalk.bold("Commands:")}
   ${APP_NAME} config [-l]               Open TUI to enable/disable package resources (Tab switches scope)
   ${APP_NAME} auth <command>            Log in or out, print credentials, or check provider readiness
   ${APP_NAME} mcp <command>             Manage MCP servers
-  ${APP_NAME} <command> --help          Show help for install/remove/uninstall/update/list/config/auth/mcp
+  ${APP_NAME} flow [options]            Analyze this directory and open its project data-flow screen
+                               --port <n>   Listen on loopback port n (default: any free port)
+                               --no-open    Print the URL without opening a browser
+  ${APP_NAME} <command> --help          Show help for install/remove/uninstall/update/list/config/auth/mcp/flow
 
 ${chalk.bold("Options:")}
   --provider <name>              Provider to search for --model (requires --model)
@@ -329,6 +338,8 @@ ${chalk.bold("Options:")}
   --extension, -e <path>         Load an extension file or builtin:<name> (can be used multiple times)
   --no-extensions, -ne           Disable extension discovery and built-in extensions (explicit -e paths still work)
   --no-mcp                       Disable built-in MCP support: no servers connect and no MCP tools
+  --no-data-flow                 Disable the built-in data-flow extension (/flow and --flow)
+  --no-threat-model              Disable the built-in threat-model extension (/threat-model and --threat-model)
   --skill <path>                 Load a skill file or directory (can be used multiple times)
   --no-skills, -ns               Disable skills discovery and loading
   --prompt-template <path>       Load a prompt template file or directory (can be used multiple times)
@@ -337,8 +348,9 @@ ${chalk.bold("Options:")}
   --use-theme <name[/name]>      Set the initial interactive theme for this run
   --no-themes                    Disable theme discovery and loading
   --no-context-files, -nc        Disable AGENTS.md and CLAUDE.md discovery and loading
-  --analysis-mode                Ignore project trust and disable context, MCP, skills and built-in tools
-                                 Load only the built-in threat-model extension when available
+  --analysis-mode                Ignore project-local files, context files, settings-selected and -e extensions,
+                                 skills, prompts, themes, MCP and built-in tools; load only the built-in
+                                 threat-model extension (fails with --no-threat-model)
   --export <file> [output]       Export session file to HTML and exit
   --list-models [search]         List available models (with optional fuzzy search)
   --verbose                      Force verbose startup (overrides quietStartup setting)

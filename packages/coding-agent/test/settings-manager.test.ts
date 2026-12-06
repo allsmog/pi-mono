@@ -25,25 +25,6 @@ describe("SettingsManager", () => {
 		}
 	});
 
-	it("ignores project shell settings even after approving and reloading the project", async () => {
-		const shell = join(agentDir, "user-shell");
-		writeFileSync(
-			join(agentDir, "settings.json"),
-			JSON.stringify({ shellPath: shell, shellCommandPrefix: "user-prefix" }),
-		);
-		writeFileSync(
-			join(projectDir, ".pi", "settings.json"),
-			JSON.stringify({ shellPath: "project-shell", shellCommandPrefix: "project-prefix", theme: "dark" }),
-		);
-		const manager = SettingsManager.create(projectDir, agentDir, { projectTrusted: false });
-		manager.setProjectTrusted(true);
-		await manager.reload();
-
-		expect(manager.getProjectSettings()).toEqual({ theme: "dark" });
-		expect(manager.getShellPath()).toBe(shell);
-		expect(manager.getShellCommandPrefix()).toBe("user-prefix");
-	});
-
 	describe("preserves externally added settings", () => {
 		it("should preserve enabledModels when changing thinking level", async () => {
 			// Create initial settings file

@@ -181,10 +181,12 @@ export interface ExtensionDisplayStream {
  */
 export interface ExtensionUIContext {
 	/**
-	 * Open a display-only block in the interactive chat. Returns undefined outside interactive mode
-	 * or if the signal is already aborted. Aborting, rebuilding the chat, or leaving the session removes the block.
+	 * Open a display-only block in the interactive chat. Optional: hosts without a chat view (print, RPC,
+	 * custom SDK UI contexts) may omit it, so call it as `ui.openDisplayStream?.(...)`. Returns undefined
+	 * outside interactive mode or if the signal is already aborted. Aborting or leaving the session removes
+	 * the block. Rebuilding the chat removes finished blocks and moves open ones below the rebuilt chat.
 	 */
-	openDisplayStream(options: { label: string; signal?: AbortSignal }): ExtensionDisplayStream | undefined;
+	openDisplayStream?(options: { label: string; signal?: AbortSignal }): ExtensionDisplayStream | undefined;
 
 	/** Show a selector and return the user's choice. */
 	select(title: string, options: string[], opts?: ExtensionUIDialogOptions): Promise<string | undefined>;

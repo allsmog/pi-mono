@@ -569,7 +569,7 @@ describe("ExtensionRunner", () => {
 		it("opens display streams only through a live TUI context and emits no UI prompt hooks", async () => {
 			const result = await discoverAndLoadExtensions([], tempDir, tempDir);
 			const runner = new ExtensionRunner(result.extensions, result.runtime, tempDir, sessionManager, modelRegistry);
-			const openDisplayStream = vi.fn<ExtensionUIContext["openDisplayStream"]>(() => ({
+			const openDisplayStream = vi.fn<NonNullable<ExtensionUIContext["openDisplayStream"]>>(() => ({
 				appendText: vi.fn(),
 				startTool: vi.fn(() => ({ finish: vi.fn() })),
 				finish: vi.fn(),
@@ -579,15 +579,15 @@ describe("ExtensionRunner", () => {
 			const options = { label: "Display", signal: new AbortController().signal };
 			const emit = vi.spyOn(runner, "emit");
 
-			expect(runner.getUIContext().openDisplayStream(options)).toBeUndefined();
+			expect(runner.getUIContext().openDisplayStream).toBeUndefined();
 			for (const mode of ["print", "rpc"] as const) {
 				runner.setUIContext(ui, mode);
-				expect(runner.getUIContext().openDisplayStream(options)).toBeUndefined();
+				expect(runner.getUIContext().openDisplayStream?.(options)).toBeUndefined();
 			}
 			expect(openDisplayStream).not.toHaveBeenCalled();
 			runner.setUIContext(ui, "tui");
 			const capturedUi = runner.getUIContext();
-			expect(capturedUi.openDisplayStream(options)).toBe(openDisplayStream.mock.results[0]?.value);
+			expect(capturedUi.openDisplayStream?.(options)).toBe(openDisplayStream.mock.results[0]?.value);
 			expect(openDisplayStream).toHaveBeenCalledOnce();
 			const [forwardedOptions] = openDisplayStream.mock.calls[0];
 			expect(forwardedOptions.label).toBe(options.label);
@@ -596,9 +596,21 @@ describe("ExtensionRunner", () => {
 			runner.invalidate();
 			expect(forwardedOptions.signal?.aborted).toBe(true);
 			expect(options.signal.aborted).toBe(false);
-			expect(capturedUi.openDisplayStream(options)).toBeUndefined();
+			expect(capturedUi.openDisplayStream?.(options)).toBeUndefined();
 			await Promise.resolve();
 			expect(emit).not.toHaveBeenCalled();
+		});
+
+		it("accepts host UI contexts without display streams", async () => {
+			const result = await discoverAndLoadExtensions([], tempDir, tempDir);
+			const runner = new ExtensionRunner(result.extensions, result.runtime, tempDir, sessionManager, modelRegistry);
+			const hostUi = createTestUiContext();
+			runner.setUIContext(hostUi, "tui");
+
+			const ui = runner.getUIContext();
+			expect("openDisplayStream" in hostUi).toBe(false);
+			expect(ui.openDisplayStream).toBeUndefined();
+			expect(() => ui.openDisplayStream?.({ label: "Display" })).not.toThrow();
 		});
 
 		it("exposes project trust state on ExtensionContext", async () => {
