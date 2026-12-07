@@ -1,8 +1,10 @@
 import { stripVTControlCharacters } from "node:util";
 import { Box, Text } from "@earendil-works/pi-tui";
 import type { ExtensionAPI, ExtensionDisplayTool, ExtensionUIContext } from "../../core/extensions/types.ts";
+import { terminalUnsafeChars } from "./dfd-views.ts";
 import type { GeneratedStage } from "./prompts.ts";
-import type { DraftSummary, ReadRejection, StageFailureCode, StageProgressEvent, StageTool } from "./stage-tools.ts";
+import type { StageFailureCode } from "./stage-failure.ts";
+import type { DraftSummary, ReadRejection, StageProgressEvent, StageTool } from "./stage-tools.ts";
 
 /** Custom session entry type for stage receipts. Custom entries never enter model context. */
 export const THREAT_MODEL_STAGE_ENTRY_TYPE = "threat-model-stage";
@@ -54,6 +56,8 @@ const failureActions: Record<ReceiptFailureCode, string> = {
 	TM_STAGE_REF_INVALID: "The draft referenced evidence or records outside its scope. Review the scope and retry.",
 	TM_STAGE_BUDGET_EXHAUSTED:
 		"The stage reached its modeling limits. Retry with a smaller scope or another direct model.",
+	TM_STAGE_ROUND_LIMIT:
+		"The stage reached its request limit for one run; its drafts so far were saved. Run /threat-model and choose Resume generation for the next bounded round, or /threat-model drill <scope-id> for a smaller scope.",
 	TM_STAGE_IDLE_TIMEOUT: "The provider stopped responding. Retry or choose another direct model.",
 	TM_STAGE_WALL_TIMEOUT: "The stage reached its time limit. Retry with a smaller scope.",
 	TM_STAGE_CANCELLED: "Generation cancelled. Reopen /threat-model to inspect or resume.",
@@ -191,7 +195,7 @@ export function buildStageCardMessage(event: StageReceipt): { customType: string
 			content: `${stage}: failed · ${describeStageFailure(event.reason)}`,
 		};
 	}
-	const parts = [`${stage}: complete`, `${event.filesRead} ${event.filesRead === 1 ? "file" : "files"} read`];
+	const parts = [`${stage}: complete`, `${formatCount(event.filesRead, "file")} read`];
 	if (event.counts) parts.push(formatPairedCounts(event.counts, event.pairedCounts));
 	return { customType: THREAT_MODEL_STAGE_ENTRY_TYPE, content: parts.join(" · ") };
 }
@@ -202,7 +206,7 @@ export function registerThreatModelStageRenderer(pi: ExtensionAPI): void {
 		const raw = entry.data?.content;
 		const content =
 			typeof raw === "string"
-				? stripVTControlCharacters(raw).replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, " ")
+				? stripVTControlCharacters(raw).replace(terminalUnsafeChars, " ")
 				: "Stage receipt unavailable";
 		const box = new Box(1, 1, (text) => theme.bg("customMessageBg", text));
 		box.addChild(new Text(`${theme.fg("accent", "Threat model")} · ${content}`, 0, 0));

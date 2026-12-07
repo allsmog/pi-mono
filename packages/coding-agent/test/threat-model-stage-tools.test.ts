@@ -15,29 +15,26 @@ import {
 import { convertResponsesMessages } from "@earendil-works/pi-ai/api/openai-responses-shared";
 import { registerFauxProvider, streamSimple } from "@earendil-works/pi-ai/compat";
 import { normalizeContext } from "@earendil-works/pi-ai/utils/transcript";
-import {
-	adaptFlowGraph,
-	type ControlObservation,
-	type DataFlow,
-	type FlowGraph,
-	sanitizeToolResult,
-	type ThreatModelWorkspace,
-	type ThreatScenario,
-} from "@earendil-works/pi-threat-model";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { AuthStorage } from "../src/core/auth-storage.ts";
 import type { ExtensionDisplayTool, ExtensionUIContext } from "../src/core/extensions/types.ts";
 import type { ModelRegistry } from "../src/core/model-registry.ts";
 import { stageUserPrompt } from "../src/extensions/threat-model/prompts.ts";
+import { StageFailure } from "../src/extensions/threat-model/stage-failure.ts";
 import {
 	type DraftStageOptions,
 	draftThreatModelPass,
 	draftThreatModelStage,
-	StageFailure,
 	type StageProgressEvent,
 	supportsPairedDrafts,
 } from "../src/extensions/threat-model/stage-tools.ts";
 import { buildStageCardMessage, createThreatModelStageDisplay } from "../src/extensions/threat-model/stream-ui.ts";
+import type { FlowGraph } from "../src/flow/types.ts";
+import type { DataFlow } from "../src/threat-model/architecture.ts";
+import type { ControlObservation, ThreatScenario } from "../src/threat-model/risk.ts";
+import { adaptFlowGraph } from "../src/threat-model/scope/flow-adapter.ts";
+import { sanitizeToolResult } from "../src/threat-model/security/result-sanitizer.ts";
+import type { ThreatModelWorkspace } from "../src/threat-model/workspace.ts";
 import { createInMemoryModelRegistry } from "./model-runtime-test-utils.ts";
 import { createTestUiContext, getMessageText } from "./suite/harness.ts";
 
@@ -105,7 +102,7 @@ async function fixture(modelOverrides: Partial<Model<string>> = {}) {
 		version: 1,
 		flowGraph: graph,
 		rootScopeId,
-		snapshots: [],
+		completions: [],
 		records: {
 			scopes,
 			trustZones,
@@ -149,8 +146,9 @@ async function fixture(modelOverrides: Partial<Model<string>> = {}) {
 		onProgress: (event: StageProgressEvent) => progress.push(event),
 	});
 	const context = { model, modelRegistry };
-	const run = (options: Partial<DraftStageOptions> = {}) =>
+	const runStage = (options: Partial<DraftStageOptions> = {}) =>
 		draftThreatModelStage({ ...draftOptions(), stage: "S1", ...options }, context);
+	const run = async (options: Partial<DraftStageOptions> = {}) => (await runStage(options)).first;
 	const runPass = (
 		pass: Parameters<typeof draftThreatModelPass>[0]["pass"],
 		options: Partial<DraftStageOptions> = {},
@@ -159,7 +157,7 @@ async function fixture(modelOverrides: Partial<Model<string>> = {}) {
 			{ ...draftOptions(), ...options, pass, manifests: { modules: [], evidence: [], warnings: [] } },
 			context,
 		);
-	return { root, workspace, progress, requests, auth, stream, model, run, runPass };
+	return { root, workspace, progress, requests, auth, stream, model, run, runStage, runPass };
 }
 
 type Fixture = Awaited<ReturnType<typeof fixture>>;
@@ -561,6 +559,20 @@ describe("defensive threat-model stage drafts", () => {
 				metrics: { turns: 1, toolCalls: 1, retries: 0, usage: { source: "faux", cacheRead: 0 } },
 			});
 			expect(registration.getPendingResponseCount()).toBe(0);
+		} finally {
+			registration.unregister();
+		}
+	});
+
+	it("returns the provider and model that served the stage for its completion receipt", async () => {
+		const registration = registerFauxProvider({ api: "faux", provider: "faux" });
+		try {
+			const host = await fixture(registration.getModel());
+			host.stream.mockImplementation((model, context, options) => streamSimple(model, context, options));
+			registration.setResponses([tools(fauxToolCall("tm_list_files", {})), tools(commit())]);
+			const { models } = await host.runStage();
+			// Two requests to one model are one entry.
+			expect(models).toEqual([{ provider: "faux", id: registration.getModel().id }]);
 		} finally {
 			registration.unregister();
 		}
@@ -1002,39 +1014,67 @@ async function architectureFixture(rows: number) {
 	return host;
 }
 
-function architectureDraft(host: Fixture, label: string) {
-	const scenario = receiptScenario(host, `draft:receipt-${label}`);
-	const control: ControlObservation = {
-		id: `control:receipt-${label}`,
-		scenarioId: scenario.id,
+function unknownControl(scenarioId: string, id = `control:${scenarioId}`): ControlObservation {
+	return {
+		id,
+		scenarioId,
 		control: "Retention policy review",
 		state: "unknown",
 		rationale: "The inventory did not establish the retention policy.",
 		evidenceIds: [],
 	};
+}
+
+/** A1 draft adding one new scenario, with an unknown control for it and for each shown scenario. */
+function architectureDraft(host: Fixture, label: string, shownIds: readonly string[] = []) {
+	const scenario = receiptScenario(host, `draft:receipt-${label}`);
 	return tools(
 		fauxToolCall("tm_commit_stage", {
 			status: "draft",
 			s3: { records: { scenarios: [scenario] } },
-			s4: { records: { controlObservations: [control] } },
+			s4: {
+				records: {
+					controlObservations: [
+						unknownControl(scenario.id, `control:receipt-${label}`),
+						...shownIds.map((id) => unknownControl(id)),
+					],
+				},
+			},
 		}),
 	);
 }
 
+/** Answer requests in order; each responder sees the scenario IDs its inventory actually showed. */
+function respondInOrder(host: Fixture, ...responders: Array<(shownIds: string[]) => AssistantMessage>) {
+	host.stream.mockImplementation((_model, context) => {
+		host.requests.push(structuredClone(context));
+		const responder = responders.shift();
+		if (!responder) throw new Error("Unexpected stage request");
+		const stream = createAssistantMessageEventStream();
+		stream.end(responder(untrustedFrame(getMessageText(context.messages[0]))));
+		return stream;
+	});
+}
+
 function openArchitectureRun(host: Fixture, labels: string[], controller: AbortController) {
 	const streams = labels.map(() => createAssistantMessageEventStream());
-	let opened = 0;
-	host.stream.mockImplementation(() => {
-		const stream = streams[opened++];
+	const contexts: Parameters<ModelRegistry["streamSimple"]>[1][] = [];
+	host.stream.mockImplementation((_model, context) => {
+		const stream = streams[contexts.length];
 		if (!stream) throw new Error("Unexpected A1 request");
+		contexts.push(context);
 		return stream;
 	});
 	const run = host.runPass("A1", { signal: controller.signal });
 	void run.catch(() => {}); // Attach a handler while the test is driving open streams.
 	return {
 		streams,
+		contexts,
 		run,
-		finish: (shard: number) => streams[shard].end(architectureDraft(host, labels[shard])),
+		finish: (shard: number) =>
+			streams[shard].end(
+				architectureDraft(host, labels[shard], untrustedFrame(getMessageText(contexts[shard].messages[0]))),
+			),
 		async close() {
 			controller.abort();
 			for (const stream of streams) stream.end(fauxAssistantMessage(""));
@@ -1276,7 +1316,7 @@ describe("defensive threat-model paired drafts", () => {
 				),
 			});
 			expect(host.workspace).toEqual(before);
-			expect(result).toEqual({ first: before, second: before });
+			expect(result).toEqual({ first: before, second: before, models: [{ provider: "faux", id: "faux-1" }] });
 			expect(JSON.stringify(host.progress)).not.toContain(secretLine);
 		},
 	);
@@ -1353,38 +1393,32 @@ describe("defensive threat-model paired drafts", () => {
 
 	it("keeps A1 at one uncached request for twelve eligible rows", async () => {
 		const host = await architectureFixture(12);
-		script(host, architectureDraft(host, "intake"));
+		respondInOrder(host, (ids) => architectureDraft(host, "intake", ids));
 		await host.runPass("A1");
 		expect(host.stream).toHaveBeenCalledOnce();
+		expect(untrustedFrame(getMessageText(host.requests[0].messages[0]))).toHaveLength(12);
 		expect(host.stream.mock.calls[0][2]).toMatchObject({ cacheRetention: "none" });
 		expect(host.stream.mock.calls[0][2]?.sessionId).toBeUndefined();
 	});
 
-	it("drafts A1 in four disjoint ten-row shards, then covers the remainder in a further wave", async () => {
+	it("drafts A1 in four disjoint ten-row batches, then covers the remainder in a further wave", async () => {
 		const host = await architectureFixture(45);
 		const before = structuredClone(host.workspace);
 		const labels = ["intake", "index", "archive", "review", "remainder"];
-		script(host, ...labels.map((label) => architectureDraft(host, label)));
+		respondInOrder(host, ...labels.map((label) => (ids: string[]) => architectureDraft(host, label, ids)));
 		const { first, second } = await host.runPass("A1");
-		const sharedContexts = new Set<string>();
-		const shown = host.requests.map(({ messages }) => {
-			expect(messages.map(({ role }) => role)).toEqual(["user", "user"]);
-			sharedContexts.add(getMessageText(messages[0]));
-			const inventory = /\[UNTRUSTED DATA ([a-f0-9]+)\]\n([\s\S]+)\n\[END UNTRUSTED DATA \1\]$/.exec(
-				getMessageText(messages[1]),
-			);
-			if (!inventory) throw new Error("Missing A1 shard inventory frame");
-			const { scenarios } = JSON.parse(inventory[2]) as { scenarios: ThreatScenario[] };
-			return scenarios.map(({ id }) => id);
+		const shown = host.requests.map(({ messages, systemPrompt }) => {
+			expect(messages.map(({ role }) => role)).toEqual(["user"]);
+			expect(systemPrompt).toContain("one bounded batch");
+			return untrustedFrame(getMessageText(messages[0]));
 		});
-		expect(sharedContexts.size).toBe(1);
 		const sorted = before.records.scenarios.map(({ id }) => id).sort();
 		const selected = sorted.slice(0, 40);
-		expect(shown.slice(0, 4)).toEqual(
+		expect(shown.slice(0, 4).map((ids) => ids.toSorted())).toEqual(
 			Array.from({ length: 4 }, (_, shard) => selected.filter((_, index) => index % 4 === shard)),
 		);
 		// No saved scenario is silently dropped: the five rows past the first wave get their own bounded request.
-		expect(shown.slice(4)).toEqual([sorted.slice(40)]);
+		expect(shown.slice(4).map((ids) => ids.toSorted())).toEqual([sorted.slice(40)]);
 		expect(new Set(shown.flat()).size).toBe(45);
 		for (const draft of [first, second]) {
 			expect(draft.records.scenarios.slice(0, 45)).toEqual(before.records.scenarios);
@@ -1392,21 +1426,42 @@ describe("defensive threat-model paired drafts", () => {
 				labels.map((label) => `draft:receipt-${label}`),
 			);
 		}
-		expect(second.records.controlObservations.map(({ scenarioId }) => scenarioId)).toEqual(
-			labels.map((label) => `draft:receipt-${label}`),
-		);
-		expect(host.progress.filter(({ kind }) => kind === "stage-start").map((event) => event)).toMatchObject(
+		const controlled = new Set(second.records.controlObservations.map(({ scenarioId }) => scenarioId));
+		expect(controlled).toEqual(new Set(second.records.scenarios.map(({ id }) => id)));
+		expect(host.progress.filter(({ kind }) => kind === "stage-start")).toMatchObject(
 			labels.map((_, index) => ({ round: index + 1 })),
 		);
 		expect(host.progress.at(-1)).toMatchObject({
 			kind: "stage-complete",
 			counts: { stage: "S3", scenarios: 5 },
-			pairedCounts: { stage: "S4", controls: 5 },
+			pairedCounts: { stage: "S4", controls: 50 },
 		});
+		expect(host.progress.at(-1)).not.toHaveProperty("uncovered");
 		expect(host.workspace).toEqual(before);
 	});
 
-	it("warms A1 before starting concurrent siblings and merges in plan order", async () => {
+	it("returns each distinct model that served a pass's batches, as the responses reported them", async () => {
+		const host = await architectureFixture(45);
+		const labels = ["intake", "index", "archive", "review", "remainder"];
+		// A router may report the concrete model it chose; batches without a report count as the requested model.
+		const reported = ["routed-a", undefined, "routed-a", "routed-b", undefined];
+		respondInOrder(
+			host,
+			...labels.map((label, index) => (ids: string[]) => {
+				const response = architectureDraft(host, label, ids);
+				const responseModel = reported[index];
+				return responseModel ? { ...response, responseModel } : response;
+			}),
+		);
+		const { models } = await host.runPass("A1");
+		expect(models.toSorted((a, b) => a.id.localeCompare(b.id))).toEqual([
+			{ provider: "faux", id: "faux-1" },
+			{ provider: "faux", id: "routed-a" },
+			{ provider: "faux", id: "routed-b" },
+		]);
+	});
+
+	it("starts A1 batches concurrently and merges them in plan order", async () => {
 		const host = await architectureFixture(31);
 		const before = structuredClone(host.workspace);
 		// Deliberately neither lexical nor completion order.
@@ -1415,21 +1470,17 @@ describe("defensive threat-model paired drafts", () => {
 		const { finish, run, close } = openArchitectureRun(host, labels, controller);
 		try {
 			await nextTurn();
-			expect(host.stream).toHaveBeenCalledOnce();
-			expect(host.progress.map(({ kind }) => kind)).toEqual(["stage-start"]);
-			finish(0);
-			await nextTurn();
-			// None of these three streams has returned a response, so opening all three demonstrates overlap.
+			// None of these streams has returned a response, so opening all four demonstrates overlap.
 			expect(host.stream).toHaveBeenCalledTimes(4);
-			const sessionId = host.stream.mock.calls[0][2]?.sessionId;
-			expect(sessionId).toMatch(/^tm-A1-[a-f0-9]{32}$/);
+			expect(host.progress.map(({ kind }) => kind)).toEqual(Array(4).fill("stage-start"));
 			for (const [, context, options] of host.stream.mock.calls) {
-				expect(options).toMatchObject({ cacheRetention: "short", sessionId, disableContinuation: true });
-				expect(context.messages.map(({ role }) => role)).toEqual(["user", "user"]);
-				expect(getMessageText(context.messages[0])).toBe(getMessageText(host.stream.mock.calls[0][1].messages[0]));
+				// A one-shot request has no later round to reuse a provider cache.
+				expect(options).toMatchObject({ cacheRetention: "none" });
+				expect(options?.sessionId).toBeUndefined();
+				expect(context.messages.map(({ role }) => role)).toEqual(["user"]);
 				expect(context.tools?.map(({ name }) => name)).toEqual(["tm_commit_stage"]);
 			}
-			for (const shard of [3, 2, 1]) {
+			for (const shard of [3, 2, 0, 1]) {
 				finish(shard);
 				await nextTurn();
 				if (shard !== 1) expect(host.progress.map(({ kind }) => kind)).not.toContain("stage-complete");
@@ -1439,7 +1490,12 @@ describe("defensive threat-model paired drafts", () => {
 			expect(first.records.scenarios.slice(31).map(({ id }) => id)).toEqual(scenarioIds);
 			expect(second.records.scenarios).toEqual(first.records.scenarios);
 			expect(first.records.controlObservations).toEqual([]);
-			expect(second.records.controlObservations.map(({ scenarioId }) => scenarioId)).toEqual(scenarioIds);
+			expect(
+				second.records.controlObservations.flatMap(({ scenarioId }) =>
+					scenarioId.startsWith("draft:") ? [scenarioId] : [],
+				),
+			).toEqual(scenarioIds);
+			expect(second.records.controlObservations).toHaveLength(35);
 			expect(host.workspace).toEqual(before);
 			expect(host.progress.filter(({ kind }) => kind === "stage-complete")).toHaveLength(1);
 		} finally {
@@ -1558,7 +1614,7 @@ describe("defensive threat-model paired drafts", () => {
 		expect(next.records.objectives).toEqual([objective]);
 	});
 
-	it("batches A2 risk drafts when a scope has more than ten scenarios and merges paired counts", async () => {
+	it("re-requests A2 scenarios the model dropped once, then reports them uncovered instead of covered", async () => {
 		const host = await architectureFixture(25);
 		const before = structuredClone(host.workspace);
 		host.stream.mockImplementation((_model, context) => {
@@ -1613,27 +1669,22 @@ describe("defensive threat-model paired drafts", () => {
 		});
 
 		const { first, second } = await host.runPass("A2");
-		expect(host.requests).toHaveLength(3);
-		const batchScenarioSets = host.requests.map(({ messages }) => {
-			const frame = /\[UNTRUSTED DATA ([a-f0-9]+)\]\n([\s\S]+)\n\[END UNTRUSTED DATA \1\]$/.exec(
-				getMessageText(messages[0]),
-			);
-			const parsed = JSON.parse(frame?.[2] ?? "{}") as { scenarios: Array<{ id: string }> };
-			return parsed.scenarios.map(({ id }) => id);
-		});
-		for (const batch of batchScenarioSets) {
-			expect(batch.length).toBeGreaterThan(0);
-			expect(batch.length).toBeLessThanOrEqual(10);
-		}
-		const flattened = batchScenarioSets.flat();
-		expect(new Set(flattened).size).toBe(25);
-		expect(first.records.impactAssessments).toHaveLength(3);
-		expect(second.records.mitigationPriorities).toHaveLength(3);
+		// Each response drafts only its first scenario. Every dropped scenario is requested once more, then reported.
+		const batches = host.requests.map(({ messages }) => untrustedFrame(getMessageText(messages[0])));
+		expect(batches.map((ids) => ids.length)).toEqual([9, 8, 8, 8, 7, 7]);
+		const ids = before.records.scenarios.map(({ id }) => id).sort();
+		expect(batches.slice(0, 3).flat().sort()).toEqual(ids);
+		const drafted = batches.slice(0, 3).map(([id]) => id);
+		expect(batches.slice(3).flat().sort()).toEqual(ids.filter((id) => !drafted.includes(id)));
+		expect(first.records.impactAssessments).toHaveLength(6);
+		expect(second.records.mitigationPriorities).toHaveLength(6);
 		expect(host.progress.at(-1)).toMatchObject({
 			kind: "stage-complete",
 			stage: "S5",
-			counts: { stage: "S5", impacts: 3 },
+			counts: { stage: "S5", impacts: 6 },
 			pairedCounts: { stage: "S6" },
+			uncovered: 19,
+			summary: "Drafts validated in 6 batches; 0 source files read; 19 rows not covered by the model.",
 		});
 		expect(host.workspace).toEqual(before);
 	});
@@ -1702,27 +1753,48 @@ describe("defensive threat-model paired drafts", () => {
 		expect(host.workspace).toEqual(before);
 	});
 
-	it("fails a scope beyond the batch ceiling before any request instead of saving partial coverage", async () => {
+	it("stops at the request bound with its validated drafts, and a resume covers the rest", async () => {
 		const host = await architectureFixture(161);
 		const before = structuredClone(host.workspace);
-		await expect(host.runPass("A2")).rejects.toMatchObject(new StageFailure("TM_STAGE_BUDGET_EXHAUSTED"));
-		expect(host.stream).not.toHaveBeenCalled();
-		expect(host.progress.map(({ kind }) => kind)).toEqual(["stage-metrics", "stage-error"]);
-		expect(host.progress.at(-1)).toMatchObject({ reason: "TM_STAGE_BUDGET_EXHAUSTED" });
+		respondPerScenario(host, (ids) =>
+			fauxToolCall("tm_commit_stage", {
+				status: "draft",
+				s5: { records: { impactAssessments: ids.map(impactFor) } },
+				s6: { records: { mitigationPriorities: ids.map(mitigationFor) } },
+			}),
+		);
+		const failure = await host.runPass("A2").catch((error: unknown) => error);
+		expect(failure).toBeInstanceOf(StageFailure);
+		if (!(failure instanceof StageFailure)) throw failure;
+		expect(failure.code).toBe("TM_STAGE_ROUND_LIMIT");
+		// The message names both ways forward.
+		expect(failure.message).toContain("Resume generation");
+		expect(failure.message).toContain("/threat-model drill <scope-id>");
+		expect(host.stream).toHaveBeenCalledTimes(16);
+		expect(host.progress.at(-1)).toMatchObject({ kind: "stage-error", reason: "TM_STAGE_ROUND_LIMIT" });
+		expect(failure.partial?.records.impactAssessments).toHaveLength(160);
+		expect(failure.partial?.records.mitigationPriorities).toHaveLength(160);
 		expect(host.workspace).toEqual(before);
+
+		// Coverage is read from the saved records, so the next bounded round drafts only the remaining scenario.
+		const { second } = await host.runPass("A2", { workspace: failure.partial });
+		expect(host.stream).toHaveBeenCalledTimes(17);
+		expect(untrustedFrame(getMessageText(host.requests[16].messages[0]))).toHaveLength(1);
+		expect(second.records.impactAssessments).toHaveLength(161);
+		expect(host.progress.at(-1)).toMatchObject({ kind: "stage-complete", counts: { impacts: 1 } });
 	});
 
-	it("fails rather than completes when a scenario cannot fit any bounded request", async () => {
+	it("reports a scenario that cannot fit any bounded request as uncovered, not covered", async () => {
 		const host = await architectureFixture(1);
 		const [scenario] = host.workspace.records.scenarios;
 		scenario.architecturalAssumptions = Array.from({ length: 20 }, (_, index) => `${index} ${"a".repeat(800)}`);
 		const before = structuredClone(host.workspace);
 		script(host, tools(commit()), tools(commit()));
-		await expect(host.run({ stage: "S4" })).rejects.toMatchObject(new StageFailure("TM_STAGE_BUDGET_EXHAUSTED"));
-		// One ordinary request, then one batch for the omitted row alone; no progress ends the stage.
+		const next = await host.run({ stage: "S4" });
+		// One request, then one more for the row that got no record; it then stays open for review.
 		expect(host.stream).toHaveBeenCalledTimes(2);
-		expect(host.progress.map(({ kind }) => kind)).not.toContain("stage-complete");
-		expect(host.progress.at(-1)).toMatchObject({ kind: "stage-error", reason: "TM_STAGE_BUDGET_EXHAUSTED" });
+		expect(next.records.controlObservations).toEqual([]);
+		expect(host.progress.at(-1)).toMatchObject({ kind: "stage-complete", uncovered: 1 });
 		expect(host.workspace).toEqual(before);
 	});
 
@@ -1739,10 +1811,10 @@ describe("defensive threat-model paired drafts", () => {
 		expect(host.progress.at(-1)).toMatchObject({ kind: "stage-complete" });
 	});
 
-	it("renames a new ID that two parallel A1 shards mint for different records, with its links", async () => {
+	it("renames a new ID that two parallel A1 batches mint for different records, with its links", async () => {
 		const host = await architectureFixture(31);
 		const before = structuredClone(host.workspace);
-		const shared = (title: string, control: string) =>
+		const shared = (title: string, control: string) => (ids: string[]) =>
 			tools(
 				fauxToolCall("tm_commit_stage", {
 					status: "draft",
@@ -1758,20 +1830,21 @@ describe("defensive threat-model paired drafts", () => {
 									rationale: "The inventory did not establish the policy.",
 									evidenceIds: [],
 								},
+								...ids.map((id) => unknownControl(id)),
 							],
 						},
 					},
 				}),
 			);
-		script(
+		respondInOrder(
 			host,
 			shared("Retention window", "Retention review"),
 			shared("Deletion window", "Deletion review"),
-			architectureDraft(host, "archive"),
-			architectureDraft(host, "index"),
+			(ids) => architectureDraft(host, "archive", ids),
+			(ids) => architectureDraft(host, "index", ids),
 		);
 		const { first, second } = await host.runPass("A1");
-		// Both drafts are kept after one paid round per shard, without a collision failure or a repair request.
+		// Both drafts are kept after one paid round per batch, without a collision failure or a repair request.
 		expect(host.stream).toHaveBeenCalledTimes(4);
 		expect(first.records.scenarios.slice(31).map(({ id, title }) => [id, title])).toEqual([
 			["draft:receipt-shared", "Retention window"],
@@ -1780,7 +1853,9 @@ describe("defensive threat-model paired drafts", () => {
 			["draft:receipt-index", "Receipt retention"],
 		]);
 		expect(
-			second.records.controlObservations.map(({ id, scenarioId, control }) => [id, scenarioId, control]),
+			second.records.controlObservations.flatMap(({ id, scenarioId, control }) =>
+				scenarioId.startsWith("draft:") ? [[id, scenarioId, control]] : [],
+			),
 		).toEqual([
 			["control:receipt-shared", "draft:receipt-shared", "Retention review"],
 			["control:receipt-shared-2", "draft:receipt-shared-2", "Deletion review"],
@@ -1790,12 +1865,12 @@ describe("defensive threat-model paired drafts", () => {
 		expect(host.progress.at(-1)).toMatchObject({
 			kind: "stage-complete",
 			counts: { stage: "S3", scenarios: 4 },
-			pairedCounts: { stage: "S4", controls: 4 },
+			pairedCounts: { stage: "S4", controls: 35 },
 		});
 		expect(host.workspace).toEqual(before);
 	});
 
-	it("ranks trust-boundary and unknown-posture flows ahead of verified same-zone flows before A1 sharding", async () => {
+	it("ranks trust-boundary and unknown-posture flows ahead of verified same-zone flows before A1 batching", async () => {
 		const host = await fixture();
 		const [zoneA, zoneB] = host.workspace.records.trustZones;
 		if (!zoneA || !zoneB) throw new Error("Expected two fixture trust zones");
@@ -1842,7 +1917,7 @@ describe("defensive threat-model paired drafts", () => {
 				evidenceIds: [sourceEvidence.id],
 			});
 		}
-		// Alphabetically late critical flows that must survive the 40-flow shard cap.
+		// Alphabetically late critical flows that must make the first 40-flow wave.
 		const criticalFlows: DataFlow[] = [
 			{
 				id: "flow:zzz-boundary-1",
@@ -1880,7 +1955,7 @@ describe("defensive threat-model paired drafts", () => {
 		await host.runPass("A1");
 		const shownFlowIds = host.requests.map(({ messages }) => {
 			const frame = /\[UNTRUSTED DATA ([a-f0-9]+)\]\n([\s\S]+)\n\[END UNTRUSTED DATA \1\]$/.exec(
-				getMessageText(messages[1]),
+				getMessageText(messages[0]),
 			);
 			const parsed = JSON.parse(frame?.[2] ?? "{}") as { dataFlows: Array<{ id: string }> };
 			return parsed.dataFlows.map(({ id }) => id);
@@ -2181,9 +2256,11 @@ describe("defensive threat-model paired drafts", () => {
 				fauxToolCall("tm_commit_stage", {
 					status: "draft",
 					s3: { records: { scenarios: [goodScenario] } },
-					s4: { records: {} },
+					s4: { records: { controlObservations: [unknownControl(goodScenario.id)] } },
 				}),
 			),
+			// The cited in-scope source is verified, so the unknown control gets one control-evidence request.
+			tools(commit({ controlObservations: [unknownControl(goodScenario.id)] })),
 		);
 		const { first } = await host.runPass("A1", {
 			scopeId: childScopeId,
@@ -2197,5 +2274,147 @@ describe("defensive threat-model paired drafts", () => {
 			text: expect.stringMatching(/^TM_STAGE_REF_INVALID:/),
 		});
 		expect(first.records.scenarios).toContainEqual(goodScenario);
+		expect(host.requests).toHaveLength(3);
+		expect(host.requests[2].systemPrompt).toContain("S4 control evidence");
+		expect(getMessageText(host.requests[2].messages[0])).toContain(source.trim());
+		expect(getMessageText(host.requests[2].messages[0])).not.toContain(otherSource.trim());
+	});
+});
+
+describe("A1 control evidence", () => {
+	/** A scope whose scenarios each cite one source range and have one unknown control. */
+	async function controlFixture(rows: number, contents = source) {
+		const host = await fixture();
+		await writeFile(join(host.root, file), contents);
+		const evidence = {
+			id: "evidence:source:intake",
+			summary: "Intake receipt handler.",
+			provenance: {
+				kind: "source" as const,
+				file,
+				line: 1,
+				endLine: 1,
+				sha256: createHash("sha256").update(contents).digest("hex"),
+			},
+		};
+		host.workspace.records.evidence.push(evidence);
+		host.workspace.records.scenarios = Array.from({ length: rows }, (_, index) => ({
+			...receiptScenario(host, `saved:receipt-${String(index).padStart(2, "0")}`),
+			evidenceIds: [evidence.id],
+		}));
+		host.workspace.records.controlObservations = host.workspace.records.scenarios.map(({ id }) => unknownControl(id));
+		return { host, evidence };
+	}
+
+	const emptyArchitecture = () =>
+		tools(fauxToolCall("tm_commit_stage", { status: "draft", s3: { records: {} }, s4: { records: {} } }));
+	const classify = (evidenceId: string) => (ids: string[]) =>
+		tools(
+			commit({
+				controlObservations: ids.map((id) => ({
+					...unknownControl(id),
+					state: "present",
+					rationale: "The intake handler checks the receipt kind.",
+					evidenceIds: [evidenceId],
+				})),
+			}),
+		);
+
+	it("classifies unknown controls from verified snippets in at most four bounded requests", async () => {
+		const { host, evidence } = await controlFixture(30);
+		const before = structuredClone(host.workspace);
+		respondInOrder(host, emptyArchitecture, ...Array.from({ length: 4 }, () => classify(evidence.id)));
+		const { first, second } = await host.runPass("A1");
+		expect(host.stream).toHaveBeenCalledTimes(5);
+		const batches = host.requests.slice(1).map(({ messages, systemPrompt }) => {
+			expect(systemPrompt).toContain("Defensive architecture workbench — S4 control evidence");
+			expect(getMessageText(messages[0])).toContain(source.trim());
+			return untrustedFrame(getMessageText(messages[0]));
+		});
+		expect(batches.map((ids) => ids.length)).toEqual([6, 6, 6, 6]);
+		const states = Map.groupBy(second.records.controlObservations, ({ state }) => state);
+		expect(states.get("present")).toHaveLength(24);
+		// The request bound leaves six controls unknown; they are reported, not counted as classified.
+		expect(states.get("unknown")).toHaveLength(6);
+		expect(first.records.controlObservations).toEqual(before.records.controlObservations);
+		expect(host.progress.at(-1)).toMatchObject({
+			kind: "stage-complete",
+			stage: "S3",
+			pairedCounts: { stage: "S4", controls: 24, unknowns: 0 },
+			uncovered: 6,
+		});
+		expect(host.workspace).toEqual(before);
+	});
+
+	it("sends no control-evidence request for a citation the source no longer matches", async () => {
+		const { host } = await controlFixture(2);
+		await writeFile(join(host.root, file), "export const receipt = { kind: 'changed' };\n");
+		respondInOrder(host, emptyArchitecture);
+		await host.runPass("A1");
+		expect(host.stream).toHaveBeenCalledOnce();
+	});
+
+	it("withholds a snippet that redaction would alter, so the control cannot be classified from it", async () => {
+		const contents = `export const receiptKey = "${fixtureCredential}";\n`;
+		const { host, evidence } = await controlFixture(1, contents);
+		// The altered snippet and its evidence ID are left out, so the model has nothing to cite.
+		respondInOrder(host, emptyArchitecture, (ids) =>
+			tools(
+				commit({
+					controlObservations: ids.map((id) => ({
+						...unknownControl(id),
+						state: "present",
+						rationale: "The intake handler appears to check the receipt key.",
+					})),
+				}),
+			),
+		);
+		const { second } = await host.runPass("A1");
+		expect(host.stream).toHaveBeenCalledTimes(2);
+		const prompt = getMessageText(host.requests[1].messages[0]);
+		expect(untrustedFrame(prompt)).toEqual(["saved:receipt-00"]);
+		expect(prompt).not.toContain(evidence.id);
+		expect(prompt).not.toContain("receiptKey");
+		expect(prompt).not.toContain(JSON.stringify(fixtureCredential).slice(1, -1));
+		// No unredacted snippet was delivered, so the claimed state stays unknown.
+		expect(second.records.controlObservations).toMatchObject([
+			{
+				state: "unknown",
+				rationale: expect.stringContaining("(Unverified: no source excerpt was read in this pass.)"),
+			},
+		]);
+	});
+});
+
+describe("stage prompt redaction", () => {
+	it("redacts record text with Pi's shared secret redactor, including credential formats beyond provider tokens", async () => {
+		const host = await fixture();
+		const awsKeyId = "AKIAIOSFODNN7EXAMPLE";
+		const jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJyZWNlaXB0cyJ9.c2lnbmF0dXJlLXZhbHVl";
+		host.workspace.records.scenarios = [
+			{ ...receiptScenario(host, "saved:receipt-keys"), concern: `Rotate ${awsKeyId} and the session ${jwt}.` },
+		];
+		const prompt = stageUserPrompt(host.workspace, host.workspace.rootScopeId, "S5", [], [], new Set([file]));
+		expect(prompt.text).toContain("Rotate [redacted] and the session [redacted].");
+		expect(prompt.text).not.toContain(awsKeyId);
+		expect(prompt.text).not.toContain(jwt);
+	});
+});
+
+describe("A1 coverage from returned records", () => {
+	it("re-requests the scenarios a single A1 request dropped instead of marking them covered", async () => {
+		const host = await architectureFixture(12);
+		respondInOrder(
+			host,
+			(ids) => architectureDraft(host, "intake", ids.slice(0, 5)),
+			(ids) => architectureDraft(host, "review", ids.slice(0, 3)),
+		);
+		const { second } = await host.runPass("A1");
+		const shown = host.requests.map(({ messages }) => untrustedFrame(getMessageText(messages[0])));
+		expect(shown.map((ids) => ids.length)).toEqual([12, 7]);
+		expect(shown[1].every((id) => !shown[0].slice(0, 5).includes(id))).toBe(true);
+		const controlled = new Set(second.records.controlObservations.map(({ scenarioId }) => scenarioId));
+		expect(second.records.scenarios.filter(({ id }) => !controlled.has(id))).toHaveLength(4);
+		expect(host.progress.at(-1)).toMatchObject({ kind: "stage-complete", uncovered: 4 });
 	});
 });

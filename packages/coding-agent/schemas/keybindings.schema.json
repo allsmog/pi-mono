@@ -371,10 +371,6 @@
       "$ref": "#/$defs/KeybindingValue",
       "description": "Threat model: show triage"
     },
-    "app.threatModel.jump": {
-      "$ref": "#/$defs/KeybindingValue",
-      "description": "Threat model: jump to a record or view"
-    },
     "app.threatModel.scopes": {
       "$ref": "#/$defs/KeybindingValue",
       "description": "Threat model: show scopes"
@@ -451,21 +447,29 @@
       "$ref": "#/$defs/KeybindingValue",
       "description": "Threat model: regenerate"
     },
-    "app.threatModel.panUp": {
+    "app.threatModel.accept": {
       "$ref": "#/$defs/KeybindingValue",
-      "description": "Threat model: scroll diagram up"
+      "description": "Threat model: accept selected item"
     },
-    "app.threatModel.panDown": {
+    "app.threatModel.reject": {
       "$ref": "#/$defs/KeybindingValue",
-      "description": "Threat model: scroll diagram down"
+      "description": "Threat model: reject selected item"
     },
-    "app.threatModel.panLeft": {
+    "app.threatModel.defer": {
       "$ref": "#/$defs/KeybindingValue",
-      "description": "Threat model: pan diagram left"
+      "description": "Threat model: defer selected item"
     },
-    "app.threatModel.panRight": {
+    "app.threatModel.requestRevision": {
       "$ref": "#/$defs/KeybindingValue",
-      "description": "Threat model: pan diagram right"
+      "description": "Threat model: request a revision of selected item"
+    },
+    "app.threatModel.resolveContest": {
+      "$ref": "#/$defs/KeybindingValue",
+      "description": "Threat model: resolve the selected open contest"
+    },
+    "app.threatModel.reviewFilter": {
+      "$ref": "#/$defs/KeybindingValue",
+      "description": "Threat model: cycle review-status filters"
     }
   },
   "additionalProperties": {

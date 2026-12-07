@@ -27,7 +27,6 @@ const WORKSPACE = {
 	"@earendil-works/pi-telemetry": "packages/telemetry/src",
 	"@earendil-works/pi-mcp": "packages/mcp/src",
 	"@earendil-works/pi-schema": "packages/schema/src",
-	"@earendil-works/pi-threat-model": "packages/threat-model/src",
 	"@earendil-works/pi-tui": "packages/tui/src",
 };
 

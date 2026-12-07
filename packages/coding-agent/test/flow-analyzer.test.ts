@@ -474,4 +474,47 @@ describe("project flow analyzer", () => {
 		expect(incoming("service/app.py")).toEqual([3]);
 		expect(edgesFor(graph, "src/web/app.ts").some((edge) => edge.source === "host:filesystem")).toBe(true);
 	});
+
+	describe("cost on hostile source and ignore files", () => {
+		it("scans crafted source lines in linear time", async () => {
+			// Before the fix, at n = 128,000 each file took 1-25 s (about 66 s in total); the 4,000-character
+			// secret-assignment line alone took 2 s and grew cubically.
+			const n = 128_000;
+			await write("src/secret.ts", `console.log(1); ${"token".repeat(800)}`);
+			await write("src/url.ts", `console.log(1); ${"a.".repeat(n / 2)}a://x`);
+			await write("src/route.ts", `import express from "express";\n${"a$".repeat(n / 2)}\n`);
+			await write("src/database.ts", `import db from "sqlite";\n${"a$".repeat(n / 2)} x.exec(\n`);
+			await write("src/open.ts", `import fs from "node:fs";\n${"open(".repeat(n / 5)}\n`);
+			await write("src/regex.ts", "/[".repeat(n / 2));
+			await write("src/imports.ts", 'import"a";'.repeat(n / 10));
+			await write("tool/open.py", "open(".repeat(n / 5));
+			await write("tool/strings.py", `"${'\\"'.repeat(n / 2)}`);
+			await write("crate/raw.rs", 'r#"'.repeat(n / 3));
+			await write("crate/strings.rs", `"${'\\"'.repeat(n / 2)}`);
+			const started = performance.now();
+			const graph = await analyzeProject(project);
+			expect(performance.now() - started).toBeLessThan(3_000);
+			expect(graph.project.fileCount).toBe(11);
+		});
+
+		it("matches repeated `**/` ignore segments in linear time", async () => {
+			// With the ignore package this scan took 4 s at depth 20 and grows about threefold every two levels.
+			await write(".gitignore", `a/${"**/".repeat(12)}b\n`);
+			await write(`${Array.from({ length: 24 }, () => "a").join("/")}/main.ts`, "console.log(1);\n");
+			const started = performance.now();
+			const graph = await analyzeProject(project);
+			expect(performance.now() - started).toBeLessThan(1_000);
+			expect(graph.project.fileCount).toBe(1);
+		});
+
+		it("stops evaluating hostile ignore rules at the scan budget", async () => {
+			const name = "a".repeat(200);
+			await write(".gitignore", Array.from({ length: 512 }, (_, i) => `**/*${"a".repeat(90)}b/**/x${i}`).join("\n"));
+			for (let i = 0; i < 50; i++) await write(`${name}/${name}/${name}/${name}/${name}${i}.ts`, "");
+			const started = performance.now();
+			const graph = await analyzeProject(project);
+			expect(performance.now() - started).toBeLessThan(5_000);
+			expect(graph.warnings).toContain("Ignore-rule evaluation limit reached. This overview is partial.");
+		});
+	});
 });

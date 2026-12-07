@@ -1,6 +1,5 @@
-import { createHash } from "node:crypto";
-import { cp, mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { cp, mkdir, readdir, readFile, stat, writeFile } from "node:fs/promises";
+import { userInfo } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -13,38 +12,36 @@ import {
 	type TranscriptContext,
 } from "@earendil-works/pi-ai";
 import { type FauxResponseFactory, type FauxResponseStep, registerFauxProvider } from "@earendil-works/pi-ai/compat";
-import {
-	applyWorkspaceEdit,
-	type ControlObservation,
-	checkWorkspaceFreshness,
-	completedStagesForScope,
-	type ModelRecords,
-	type Scope,
-	type ThreatModelWorkspace,
-	WorkspaceStore,
-} from "@earendil-works/pi-threat-model";
 import { Container, getKeybindings, setKeybindings, stripTerminalSequences, type TUI } from "@earendil-works/pi-tui";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { VERSION } from "../src/config.ts";
 import { emitSessionShutdownEvent } from "../src/core/extensions/runner.ts";
 import type { ExtensionUIContext, TerminalInputHandler } from "../src/core/extensions/types.ts";
 import { KeybindingsManager } from "../src/core/keybindings.ts";
 import { SessionManager } from "../src/core/session-manager.ts";
 import { renderFocusGrounding } from "../src/extensions/threat-model/compaction.ts";
-import threatModelExtension from "../src/extensions/threat-model/index.ts";
 import { THREAT_MODEL_STAGE_ENTRY_TYPE } from "../src/extensions/threat-model/stream-ui.ts";
-import { inspectThreatModel } from "../src/extensions/threat-model/tui.ts";
 import { ExtensionSelectorComponent } from "../src/modes/interactive/components/extension-selector.ts";
 import { InteractiveMode } from "../src/modes/interactive/interactive-mode.ts";
 import { initTheme, theme } from "../src/modes/interactive/theme/theme.ts";
-import { createHarness, createTestUiContext, getMessageText, getToolResult, type Harness } from "./suite/harness.ts";
+import type { Scope } from "../src/threat-model/architecture.ts";
+import type { ControlObservation } from "../src/threat-model/risk.ts";
+import { completedStagesForScope, recordedSurveyFingerprints } from "../src/threat-model/workspace/completions.ts";
+import { applyWorkspaceEdit } from "../src/threat-model/workspace/live-editor.ts";
+import { checkWorkspaceFreshness } from "../src/threat-model/workspace/staleness.ts";
+import { WorkspaceStore } from "../src/threat-model/workspace/store.ts";
+import type { ModelRecords } from "../src/threat-model/workspace.ts";
+import { createTestUiContext, getMessageText, getToolResult, type Harness } from "./suite/harness.ts";
+import { bindProjectHarness, type Cleanups, threatModelProject } from "./threat-model-fixtures.ts";
 
 const stages = ["S1", "S2", "S3", "S4", "S5", "S6"] as const;
 const checkpoints = [...stages, "S7"];
-const rootCheckpoints = ["S1", ...checkpoints];
 type DraftStage = (typeof stages)[number];
 type Inventory = { focus: string; scopes: Scope[]; regeneratingRecordIds: string[] };
 const discoveryTools = ["tm_commit_stage", "tm_list_files", "tm_read_slice"];
 const root = "scope:root";
+// Human decisions and contests carry the local account name; contests a model words carry "Pi (model)".
+const reviewer = userInfo().username;
 const intake = "scope:order-intake";
 const parsing = "scope:json-parsing";
 const sourceFile = "src/http/body.js";
@@ -107,7 +104,7 @@ const leafScenario = {
 	scopeId: parsing,
 	title: "Keep parsing errors consistent",
 };
-const cleanups: Array<() => void | Promise<void>> = [];
+const cleanups: Cleanups = [];
 
 beforeAll(() => initTheme("dark"));
 afterEach(async () => {
@@ -119,9 +116,10 @@ async function createWorkbench(
 	bindings?: ConstructorParameters<typeof KeybindingsManager>[0],
 	transport: "standalone" | "paired" = "standalone",
 ) {
-	const base = await realpath(await mkdtemp(join(tmpdir(), "pi-threat-model-e2e-")));
-	cleanups.push(() => rm(base, { recursive: true, force: true }));
-	const project = join(base, fixture === "orders" ? "flow-orders" : "reports");
+	const { base, project, storeDir, store } = await threatModelProject(
+		fixture === "orders" ? "flow-orders" : "reports",
+		cleanups,
+	);
 	if (fixture === "orders") {
 		await cp(fileURLToPath(new URL("../../../examples/flow-orders/", import.meta.url)), project, { recursive: true });
 	} else {
@@ -129,11 +127,6 @@ async function createWorkbench(
 		await writeFile(join(project, "package.json"), JSON.stringify({ name: "reports", private: true }));
 		await writeFile(join(project, "index.js"), 'export const title = "Order reports";\n');
 	}
-	const config = join(base, "agent");
-	vi.stubEnv("PI_CODING_AGENT_DIR", config);
-	const storeDir = join(config, "threat-model");
-	const workspaceKey = createHash("sha256").update(project).digest("hex");
-	const store = new WorkspaceStore(storeDir, workspaceKey);
 	// The harness's generated faux API exercises the standalone compatibility path.
 	const pairedFaux = transport === "paired" ? registerFauxProvider({ api: "faux", provider: "faux" }) : undefined;
 	if (pairedFaux) cleanups.push(pairedFaux.unregister);
@@ -252,10 +245,9 @@ async function createWorkbench(
 		},
 	});
 	async function open(sessionManager = SessionManager.create(project, sessionDir)) {
-		const harness = await createHarness({
+		const harness = await bindProjectHarness(project, ui, cleanups, {
 			sessionManager,
 			extensionFactories: [
-				threatModelExtension,
 				(pi) => {
 					if (!pairedFaux) return;
 					const model = pairedFaux.getModel();
@@ -267,14 +259,9 @@ async function createWorkbench(
 					});
 				},
 			],
-			initialActiveToolNames: ["read"],
 			settings: { compaction: { enabled: false, keepRecentTokens: 1 } },
+			onError: ({ error }) => alerts.push(error),
 		});
-		cleanups.push(harness.cleanup);
-		// The harness allocates a new cwd for each session. Both point at the same temp checkout for real resume.
-		await rm(harness.tempDir, { recursive: true });
-		await symlink(project, harness.tempDir, "junction");
-		await harness.session.bindExtensions({ mode: "tui", uiContext: ui, onError: ({ error }) => alerts.push(error) });
 		if (pairedFaux) expect(harness.session.model?.api).toBe("faux");
 		return harness;
 	}
@@ -343,7 +330,7 @@ async function createWorkbench(
 							(stored) => {
 								if (!stored)
 									scriptFailures.push(new Error("Receipt was sent before the workspace was created"));
-								else receipt.savedStages = stored.workspace.snapshots.map(({ stage }) => stage);
+								else receipt.savedStages = stored.workspace.completions.map(({ stage }) => stage);
 							},
 							(error) => void scriptFailures.push(error),
 						),
@@ -534,9 +521,9 @@ const generateRoot = (remaining: readonly DraftStage[] = stages) =>
 function inspectPairRequest(
 	context: TranscriptContext,
 	pass: "D1" | "A1" | "A2",
-	options: { firstRound?: boolean; sharded?: boolean } = {},
+	options: { firstRound?: boolean } = {},
 ) {
-	const { firstRound = true, sharded = false } = options;
+	const { firstRound = true } = options;
 	const stagesForPass = { D1: "S1/S2", A1: "S3/S4", A2: "S5/S6" } as const;
 	const prompt = getCurrentSystemPrompt(context.messages);
 	expect(prompt).toContain(`Defensive architecture workbench — ${pass} (${stagesForPass[pass]})`);
@@ -549,7 +536,7 @@ function inspectPairRequest(
 	expect(JSON.stringify(context.messages)).not.toContain(chatOnly);
 	const messages = context.messages.filter(({ role }) => role === "user");
 	if (firstRound) {
-		expect(messages.map(({ role }) => role)).toEqual(sharded ? ["user", "user"] : ["user"]);
+		expect(messages.map(({ role }) => role)).toEqual(["user"]);
 		expect(context.messages.filter(({ role }) => role === "toolResult")).toHaveLength(0);
 	}
 	const parseFrame = (message: (typeof messages)[number]) => {
@@ -564,11 +551,6 @@ function inspectPairRequest(
 	};
 	const first = parseFrame(messages[0]);
 	expect(first.inventory).toMatchObject({ focus: root, regeneratingRecordIds: [] });
-	if (sharded) {
-		const second = parseFrame(messages[1]);
-		expect(second.inventory).toMatchObject({ focus: root, regeneratingRecordIds: [] });
-		expect(second.raw).not.toContain("16 * 1024");
-	}
 	if (pass === "D1") expect(first.inventory.repoMap?.scopeId).toBe(root);
 	else {
 		expect(first.inventory).not.toHaveProperty("repoMap");
@@ -584,6 +566,16 @@ function pairedCommit(pass: "D1" | "A1" | "A2", first: Partial<ModelRecords> = {
 		[left]: { records: first },
 		[right]: { records: second },
 	});
+}
+
+// The Orders A1 inventory fills its byte budget before its last flow; that flow gets one bounded follow-up request.
+const remainingOrdersFlow = "data-flow:network:clients>component:.:input";
+
+function a1FlowFollowUp(context: TranscriptContext) {
+	const inventory = inspectPairRequest(context, "A1") as Inventory & { dataFlows: Array<{ id: string }> };
+	expect(getCurrentSystemPrompt(context.messages)).toContain("one bounded batch");
+	expect(inventory.dataFlows.map(({ id }) => id)).toEqual([remainingOrdersFlow]);
+	return pairedCommit("A1");
 }
 
 describe("paired threat-model workbench with the Orders project", () => {
@@ -622,37 +614,60 @@ describe("paired threat-model workbench with the Orders project", () => {
 				expect(inventory).toMatchObject({ objectives: [{ id: objective.id }] });
 				return pairedCommit("A1", { scenarios: [scenario] }, { controlObservations: [bodyControl] });
 			},
+			a1FlowFollowUp,
+			(context) => {
+				// The objective cites the D1 proof, which the evidence verifier confirms; the unknown control gets it.
+				expect(getCurrentSystemPrompt(context.messages)).toContain(
+					"Defensive architecture workbench — S4 control evidence",
+				);
+				expect(getCurrentTools(context.messages).map(({ name }) => name)).toEqual(["tm_commit_stage"]);
+				const prompt = getMessageText(context.messages.find(({ role }) => role === "user"));
+				expect(prompt).toContain("16 * 1024");
+				expect(prompt).toContain(proof);
+				return call("tm_commit_stage", {
+					records: {
+						controlObservations: [
+							{
+								...bodyControl,
+								state: "present",
+								rationale: "The JSON body reader enforces a fixed size budget.",
+								evidenceIds: [proof],
+							},
+						],
+					},
+				});
+			},
 			(context) => {
 				const inventory = inspectPairRequest(context, "A2");
 				expect(inventory).not.toHaveProperty("dataFlows");
 				expect(inventory).toMatchObject({
-					scenarios: [{ id: scenario.id, controlObservations: [{ id: bodyControl.id, state: "unknown" }] }],
+					scenarios: [{ id: scenario.id, controlObservations: [{ id: bodyControl.id, state: "present" }] }],
 				});
 				return pairedCommit("A2", { impactAssessments: [impact] }, { mitigationPriorities: [mitigation] });
 			},
 		]);
 		const generationTurns = workbench.turns - beforeTurns;
-		expect(generationTurns).toBe(4);
-		expect(generationTurns).toBeLessThanOrEqual(8);
+		// D1 (read, commit), A1, its flow follow-up, one control-evidence request, A2.
+		expect(generationTurns).toBe(6);
 		expect(receipts.map(({ content }) => content.slice(0, 2))).toEqual(stages);
 		expect(receipts.every(({ content }) => content.includes(": complete ·"))).toBe(true);
 		expect(receipts.map(({ savedStages }) => savedStages)).toEqual(
-			stages.map((_, index) => rootCheckpoints.slice(0, 3 + 2 * Math.floor(index / 2))),
+			stages.map((_, index) => checkpoints.slice(0, 2 + 2 * Math.floor(index / 2))),
 		);
 		expect(receipts[0].content).toContain("1 file read");
 		const ready = await workbench.load();
-		expect(ready.workspace.snapshots.map(({ stage }) => stage)).toEqual(rootCheckpoints);
+		expect(ready.workspace.completions.map(({ stage }) => stage)).toEqual(checkpoints);
 		expect([...completedStagesForScope(ready.workspace, root)]).toEqual(checkpoints);
-		const [, s1, s2, s3, s4, s5, s6] = ready.workspace.snapshots;
-		expect(s1.records.objectives).toEqual([{ ...objective, evidenceIds: [proof] }]);
-		expect(s1.records.trustZones.map(({ id }) => id)).not.toContain("zone:intake-review");
-		expect(s2.records.trustZones.map(({ id }) => id)).toContain("zone:intake-review");
-		expect(s3.records.scenarios).toEqual([scenario]);
-		expect(s3.records.controlObservations).toEqual([]);
-		expect(s4.records.controlObservations).toMatchObject([{ id: bodyControl.id, state: "unknown" }]);
-		expect(s5.records.impactAssessments).toEqual([impact]);
-		expect(s5.records.mitigationPriorities).toEqual([]);
-		expect(s6.records.mitigationPriorities).toMatchObject([{ impactAssessmentIds: [impact.id] }]);
+		const { records } = ready.workspace;
+		expect(records.objectives).toEqual([{ ...objective, evidenceIds: [proof] }]);
+		expect(records.trustZones.map(({ id }) => id)).toContain("zone:intake-review");
+		expect(records.scenarios).toEqual([scenario]);
+		expect(records.controlObservations).toMatchObject([
+			{ id: bodyControl.id, state: "present", evidenceIds: [proof] },
+		]);
+		expect(records.impactAssessments).toEqual([impact]);
+		// The classified control no longer blocks ranking.
+		expect(records.mitigationPriorities).toMatchObject([{ impactAssessmentIds: [impact.id], priority: "later" }]);
 		expect(ready.workspace.records.decisions).toEqual([]);
 		expect(workbench.approvals).toEqual([]);
 		for (const output of [
@@ -675,7 +690,7 @@ describe("paired threat-model workbench with the Orders project", () => {
 		expect((await workbench.load()).token).toBe(ready.token);
 	});
 
-	it("keeps the saved checkpoint when a later A1 shard fails after the warm draft", async () => {
+	it("keeps the saved checkpoint when one of two parallel A1 batches fails", async () => {
 		const workbench = await createWorkbench("reports", undefined, "paired");
 		const harness = await workbench.open();
 		const expectedError = [`error: Threat model: A1 (S3/S4) · ${providerFailure}`];
@@ -712,13 +727,13 @@ describe("paired threat-model workbench with the Orders project", () => {
 			"/threat-model",
 			[
 				(context) => {
-					inspectPairRequest(context, "A1", { sharded: true });
-					expect(getCurrentSystemPrompt(context.messages)).toContain("one bounded shard");
+					inspectPairRequest(context, "A1");
+					expect(getCurrentSystemPrompt(context.messages)).toContain("one bounded batch");
 					return pairedCommit("A1", { scenarios: [scenario] }, { controlObservations: [bodyControl] });
 				},
 				async (context) => {
-					inspectPairRequest(context, "A1", { sharded: true });
-					expect(getCurrentSystemPrompt(context.messages)).toContain("one bounded shard");
+					inspectPairRequest(context, "A1");
+					expect(getCurrentSystemPrompt(context.messages)).toContain("one bounded batch");
 					expect(await workbench.load()).toEqual(saved);
 					return stopped;
 				},
@@ -730,7 +745,7 @@ describe("paired threat-model workbench with the Orders project", () => {
 		expect(receipts).toEqual([
 			{
 				content: expect.stringContaining(`: failed · ${providerFailure}`),
-				savedStages: ["S1", "S1", "S2"],
+				savedStages: ["S1", "S2"],
 			},
 		]);
 	});
@@ -757,6 +772,7 @@ describe("paired threat-model workbench with the Orders project", () => {
 					await concurrent();
 					return pairedCommit("A1", { scenarios: [scenario] }, { controlObservations: [bodyControl] });
 				},
+				a1FlowFollowUp,
 			],
 			[`error: Threat model: A1 (S3/S4) · ${failure}`],
 		);
@@ -766,11 +782,11 @@ describe("paired threat-model workbench with the Orders project", () => {
 		expect(failed).toEqual(competing);
 		expect(failed.workspace.records.scenarios).toEqual([]);
 		expect(failed.workspace.records.controlObservations).toEqual([]);
-		expect(failed.workspace.snapshots.map(({ stage }) => stage)).toEqual(["S1", "S1", "S2"]);
+		expect(failed.workspace.completions.map(({ stage }) => stage)).toEqual(["S1", "S2"]);
 		expect(receipts.map(({ content }) => content.slice(0, 2))).toEqual(["S1", "S2", "S3"]);
 		expect(receipts[2]).toMatchObject({
 			content: expect.stringContaining(`: failed · ${failure}`),
-			savedStages: ["S1", "S1", "S2"],
+			savedStages: ["S1", "S2"],
 		});
 
 		const sessionFile = harness.sessionManager.getSessionFile();
@@ -784,20 +800,21 @@ describe("paired threat-model workbench with the Orders project", () => {
 				inspectPairRequest(context, "A1");
 				return pairedCommit("A1", { scenarios: [scenario] }, { controlObservations: [bodyControl] });
 			},
+			a1FlowFollowUp,
 			(context) => {
 				inspectPairRequest(context, "A2");
 				return pairedCommit("A2", { impactAssessments: [impact] }, { mitigationPriorities: [mitigation] });
 			},
 		]);
 		const ready = await workbench.load();
-		expect(ready.workspace.snapshots.map(({ stage }) => stage)).toEqual(rootCheckpoints);
-		expect(ready.workspace.snapshots.slice(0, 3)).toEqual(failed.workspace.snapshots);
+		expect(ready.workspace.completions.map(({ stage }) => stage)).toEqual(checkpoints);
+		expect(ready.workspace.completions.slice(0, 2)).toEqual(failed.workspace.completions);
 		expect(resumedReceipts.map(({ content }) => content.slice(0, 2))).toEqual(stages.slice(2));
 		expect(resumedReceipts.map(({ savedStages }) => savedStages)).toEqual([
-			rootCheckpoints.slice(0, 5),
-			rootCheckpoints.slice(0, 5),
-			rootCheckpoints.slice(0, 7),
-			rootCheckpoints.slice(0, 7),
+			checkpoints.slice(0, 4),
+			checkpoints.slice(0, 4),
+			checkpoints.slice(0, 6),
+			checkpoints.slice(0, 6),
 		]);
 	});
 });
@@ -862,8 +879,8 @@ describe("threat-model workbench with the Orders project", () => {
 		const completedS1 = "S1 Scope and objectives: complete · 0 files read";
 		const failedS2 = `S2 Trust zones and data flows: failed · ${providerFailure}`;
 		expect(receipts).toEqual([
-			{ content: completedS1, savedStages: ["S1", "S1"] },
-			{ content: failedS2, savedStages: ["S1", "S1"] },
+			{ content: completedS1, savedStages: ["S1"] },
+			{ content: failedS2, savedStages: ["S1"] },
 		]);
 		expect(workbench.streams.map(({ finished }) => finished)).toEqual([true, true]);
 		const initialStream = workbench.renderStream();
@@ -873,8 +890,7 @@ describe("threat-model workbench with the Orders project", () => {
 		expect(initialStream).toContain("stage activity — 2 turns · 3 calls · 1 retries · cache request none");
 		expect(initialStream.match(/stage activity —/g)).toHaveLength(2);
 		const saved = await workbench.load();
-		expect(saved.workspace.snapshots.map(({ stage }) => stage)).toEqual(["S1", "S1"]);
-		expect(saved.workspace.snapshots[0]).toMatchObject({ kind: "seed" });
+		expect(saved.workspace.completions.map(({ stage }) => stage)).toEqual(["S1"]);
 		const completed = completedStagesForScope(saved.workspace, root);
 		expect([...completed]).toEqual(["S1"]);
 		const resumeStages = generateRoot(stages.filter((stage) => !completed.has(stage)));
@@ -900,11 +916,18 @@ describe("threat-model workbench with the Orders project", () => {
 		expect(finishedStream).toContain("stage activity — 1 turns · 1 calls · 0 retries · cache request none");
 		expect(finishedStream).not.toContain("Evidence reference:");
 		expect(resumedReceipts.map(({ savedStages }) => savedStages)).toEqual(
-			stages.slice(1).map((_, index) => rootCheckpoints.slice(0, index + 3)),
+			stages.slice(1).map((_, index) => checkpoints.slice(0, index + 2)),
 		);
 		const ready = await workbench.load();
-		expect(ready.workspace.snapshots.map(({ stage }) => stage)).toEqual(rootCheckpoints);
-		expect(ready.workspace.snapshots.slice(0, saved.workspace.snapshots.length)).toEqual(saved.workspace.snapshots);
+		expect(ready.workspace.completions.map(({ stage }) => stage)).toEqual(checkpoints);
+		expect(ready.workspace.completions.slice(0, saved.workspace.completions.length)).toEqual(
+			saved.workspace.completions,
+		);
+		// Each drafted receipt names the faux model that served it; S7 is assembled by the host.
+		const served = { provider: resumed.session.model?.provider, id: resumed.session.model?.id };
+		expect(ready.workspace.completions.map(({ models, piVersion }) => ({ models, piVersion }))).toEqual(
+			checkpoints.map((stage) => ({ models: stage === "S7" ? undefined : [served], piVersion: VERSION })),
+		);
 		const entries = resumed.sessionManager.getEntries();
 		const cards = entries.flatMap((entry) =>
 			entry.type === "custom" && entry.customType === THREAT_MODEL_STAGE_ENTRY_TYPE
@@ -961,7 +984,7 @@ describe("threat-model workbench with the Orders project", () => {
 		expect(output.match(/\[Further stage commentary omitted: 256 KiB limit\.\]/g)).toEqual([
 			"[Further stage commentary omitted: 256 KiB limit.]",
 		]);
-		expect((await workbench.load()).workspace.snapshots.map(({ stage }) => stage)).toEqual(rootCheckpoints);
+		expect((await workbench.load()).workspace.completions.map(({ stage }) => stage)).toEqual(checkpoints);
 	});
 	it("isolates S1–S6, saves S7, and preserves attributed review across targeted regeneration", async () => {
 		const workbench = await createWorkbench();
@@ -971,8 +994,8 @@ describe("threat-model workbench with the Orders project", () => {
 		workbench.input.push(["\t", "\t", "\t", "\x1b[B", "\x1b"]);
 		await workbench.prompt(harness, "/threat-model", generateRoot());
 		const initial = await workbench.load();
-		expect(initial.workspace.snapshots.map(({ stage, scopeId }) => [stage, scopeId])).toEqual(
-			rootCheckpoints.map((stage) => [stage, root]),
+		expect(initial.workspace.completions.map(({ stage, scopeId }) => [stage, scopeId])).toEqual(
+			checkpoints.map((stage) => [stage, root]),
 		);
 		expect(initial.workspace.records.decisions).toEqual([]);
 		expect(initial.workspace.records.contests).toEqual([]);
@@ -1045,13 +1068,13 @@ describe("threat-model workbench with the Orders project", () => {
 		expect(workbench.screens.at(-1)).not.toContain(edit.reason);
 		workbench.input.push(["\r", "\x1b", "\x1b"]);
 		await workbench.prompt(harness, "/threat-model");
-		expect(workbench.detailScreens.at(-1)).toContain(`Decision [revise]: Pi reviewer · ${edit.reason}`);
+		expect(workbench.detailScreens.at(-1)).toContain(`Decision [revise]: ${reviewer} · ${edit.reason}`);
 		expect(edited.workspace.records.controlObservations[0]).toMatchObject({
 			state: edit.state,
 			rationale: edit.rationale,
 		});
 		expect(edited.workspace.records.decisions).toMatchObject([
-			{ decidedBy: "Pi reviewer", outcome: "revise", rationale: edit.reason },
+			{ decidedBy: reviewer, outcome: "revise", rationale: edit.reason },
 		]);
 		await workbench.prompt(harness, "Show current mitigation ranking.", [
 			call("tm_query", { query: { kind: "rollup" } }),
@@ -1078,7 +1101,7 @@ describe("threat-model workbench with the Orders project", () => {
 		]);
 		expect(getToolResult(harness, "tm_contest").details).toMatchObject({ status: "applied" });
 		const contested = await workbench.load();
-		expect(contested.workspace.records.contests).toMatchObject([{ raisedBy: "Pi reviewer", target, concern }]);
+		expect(contested.workspace.records.contests).toMatchObject([{ raisedBy: "Pi (model)", target, concern }]);
 		await workbench.prompt(harness, "Show ranking after the contest.", [
 			(context) => {
 				const prompt = getCurrentSystemPrompt(context.messages);
@@ -1098,7 +1121,7 @@ describe("threat-model workbench with the Orders project", () => {
 		const rankScreen = workbench.detailScreens.at(-1);
 		expect(rankScreen).toContain(`[unranked] ${mitigation.recommendation}`);
 		expect(rankScreen).toContain("Contested · [unranked]");
-		expect(rankScreen).toContain(`Open contest: Pi reviewer · ${concern}`);
+		expect(rankScreen).toContain(`Open contest: Pi (model) · ${concern}`);
 		expect(rankScreen).toContain("Model projection: unranked");
 
 		const sourcePath = join(workbench.project, sourceFile);
@@ -1127,7 +1150,7 @@ describe("threat-model workbench with the Orders project", () => {
 			...stageSteps("S6", root, () => ({ mitigationPriorities: [mitigation] }), { targetIds: [mitigation.id] }),
 		]);
 		const regenerated = await workbench.load();
-		expect(regenerated.workspace.snapshots.slice(rootCheckpoints.length).map(({ stage }) => stage)).toEqual([
+		expect(regenerated.workspace.completions.slice(checkpoints.length).map(({ stage }) => stage)).toEqual([
 			"S4",
 			"S6",
 			"S7",
@@ -1149,39 +1172,29 @@ describe("threat-model workbench with the Orders project", () => {
 		);
 		expect(regenerated.workspace.records.contests).toEqual(contested.workspace.records.contests);
 		expect(regenerated.workspace.records.decisions).toEqual(edited.workspace.records.decisions);
-		expect(regenerated.workspace.snapshots.slice(0, rootCheckpoints.length)).toEqual(initial.workspace.snapshots);
+		expect(regenerated.workspace.completions.slice(0, checkpoints.length)).toEqual(initial.workspace.completions);
 	});
 
-	it("previews HTML export without writing and exports the selected snapshot only on explicit activation", async () => {
+	it("previews HTML export without writing and exports only on explicit activation", async () => {
 		const workbench = await createWorkbench();
 		const harness = await workbench.open();
 		await workbench.prompt(harness, "/threat-model", generateRoot());
 		const initial = await workbench.load();
-		const snapshot = initial.workspace.snapshots.find(({ stage }) => stage === "S3");
-		if (!snapshot) throw new Error("Expected a captured scenario revision");
 		const captured = await workbench.store.save(
-			{
-				...initial.workspace,
-				focus: {
-					scopeId: root,
-					stage: "S3",
-					snapshotId: snapshot.id,
-					record: { kind: "scenario", id: scenario.id },
-				},
-			},
+			{ ...initial.workspace, focus: { scopeId: root, stage: "S3", record: { kind: "scenario", id: scenario.id } } },
 			initial.token,
 		);
 		const sourcePath = join(workbench.project, sourceFile);
 		const source = await readFile(sourcePath);
 		const projectEntries = (await readdir(workbench.project, { recursive: true })).sort();
 		const exports = async () => (await readdir(workbench.storeDir)).filter((name) => name.endsWith(".html"));
-		const paletteQuery = [":", ...">export html"];
 		const beforeAlerts = workbench.alerts.length;
 
+		// The keyboard help previews the export action; showing it writes nothing.
 		workbench.input.push([
-			...paletteQuery,
+			"?",
 			async (screen) => {
-				expect(screen).toMatch(/→\s+command · Export HTML/);
+				expect(screen).toContain("Export HTML privately.");
 				expect(await exports()).toEqual([]);
 			},
 			"\x1b",
@@ -1193,21 +1206,24 @@ describe("threat-model workbench with the Orders project", () => {
 			expect.stringContaining("Threat model exported to "),
 		);
 
-		for (const keys of [["o"], [...paletteQuery, "\r"]]) {
+		// Explicit activation: the inspector's export key, then the export command.
+		for (const via of ["key", "command"] as const) {
 			const beforeFiles = await exports();
-			workbench.input.push(
-				["3", "\r", ...keys],
-				[
-					async (screen) => {
-						expect(screen).toContain("[3 Scenarios]");
-						expect(screen).toContain(`scenario ${scenario.id} · ${scenario.concern}`);
-						expect(screen).toContain("HTML exported to private Pi storage.");
-					},
-					"\x1b",
-					"\x1b",
-				],
-			);
-			await workbench.prompt(harness, "/threat-model");
+			if (via === "key") {
+				workbench.input.push(
+					["3", "\r", "o"],
+					[
+						async (screen) => {
+							expect(screen).toContain("[3 Scenarios]");
+							expect(screen).toContain(`scenario ${scenario.id} · ${scenario.concern}`);
+							expect(screen).toContain("HTML exported to private Pi storage.");
+						},
+						"\x1b",
+						"\x1b",
+					],
+				);
+				await workbench.prompt(harness, "/threat-model");
+			} else await workbench.prompt(harness, "/threat-model export html");
 			const newFiles = (await exports()).filter((name) => !beforeFiles.includes(name));
 			expect(newFiles).toHaveLength(1);
 			const path = join(workbench.storeDir, newFiles[0]);
@@ -1215,9 +1231,15 @@ describe("threat-model workbench with the Orders project", () => {
 			if (process.platform !== "win32") expect((await stat(path)).mode & 0o777).toBe(0o600);
 			const html = await readFile(path, "utf8");
 			expect(html).toContain("<!doctype html>");
-			expect(html).toContain(`<dt>Snapshot</dt><dd>${snapshot.id}, Stage S3,`);
 			expect(html).toContain(scenario.title);
-			expect(html).not.toContain(mitigation.recommendation);
+			expect(html).toContain(mitigation.recommendation);
+			const { provider, id } = harness.session.model ?? {};
+			for (const stage of stages) {
+				const completedAt = initial.workspace.completions.find((receipt) => receipt.stage === stage)?.completedAt;
+				expect(html).toContain(`${stage} completed ${completedAt} by ${provider}/${id} (pi ${VERSION})`);
+			}
+			expect(html).toContain("S7 completed");
+			expect(html).not.toContain("Not recorded in the workspace");
 		}
 		expect((await readdir(workbench.project, { recursive: true })).sort()).toEqual(projectEntries);
 		expect(await readFile(sourcePath)).toEqual(source);
@@ -1289,7 +1311,7 @@ describe("threat-model workbench with the Orders project", () => {
 		]);
 		const contested = await workbench.load();
 		expect(contested.workspace.records.contests).toMatchObject([
-			{ target: { kind: "scope", id: root }, raisedBy: "Pi reviewer", concern },
+			{ target: { kind: "scope", id: root }, raisedBy: reviewer, concern },
 		]);
 		expect(workbench.statuses.at(-1)).toBe(`TM · Scopes · ${root} · contested`);
 		workbench.input.push(["g"], ["\x1b"]);
@@ -1423,8 +1445,8 @@ describe("threat-model workbench with the Orders project", () => {
 		]);
 		expect(getToolResult(harness, "tm_contest").details).toMatchObject({ status: "applied" });
 		const { workspace: reviewed } = await workbench.load();
-		expect(reviewed.records.decisions).toMatchObject([{ target, decidedBy: "Pi reviewer" }]);
-		expect(reviewed.records.contests).toMatchObject([{ target, raisedBy: "Pi reviewer", evidenceIds: [basis.id] }]);
+		expect(reviewed.records.decisions).toMatchObject([{ target, decidedBy: reviewer }]);
+		expect(reviewed.records.contests).toMatchObject([{ target, raisedBy: "Pi (model)", evidenceIds: [basis.id] }]);
 
 		const path = join(workbench.project, file);
 		await writeFile(path, `// Order archive helpers.\n${await readFile(path, "utf8")}`);
@@ -1490,11 +1512,12 @@ describe("threat-model workbench with the Orders project", () => {
 		);
 		const initial = await workbench.load();
 		expect(initial.workspace.records.dataFlows).toEqual([]);
-		const initialReceipts = initial.workspace.surveyFingerprints;
-		expect(initialReceipts).toMatchObject([
-			{ scopeId: root, stage: "S1", fingerprint: expect.stringMatching(/^[a-f0-9]{64}$/) },
-			{ scopeId: root, stage: "S2", fingerprint: expect.stringMatching(/^[a-f0-9]{64}$/) },
-		]);
+		const initialReceipts = recordedSurveyFingerprints(initial.workspace);
+		expect(initialReceipts).toEqual(
+			new Map([
+				[root, { S1: expect.stringMatching(/^[a-f0-9]{64}$/), S2: expect.stringMatching(/^[a-f0-9]{64}$/) }],
+			]),
+		);
 
 		const directory = join(workbench.project, "packages", "report-notes");
 		const child = "scope:module:packages/report-notes";
@@ -1506,8 +1529,7 @@ describe("threat-model workbench with the Orders project", () => {
 		expect(workbench.screens.at(-1)).toContain("Child scope: report-notes");
 		const reopened = await workbench.load();
 		expect(reopened.workspace.records.scopes).toContainEqual(expect.objectContaining({ id: child, parentId: root }));
-		expect(reopened.workspace.snapshots).toEqual(initial.workspace.snapshots);
-		expect(reopened.workspace.surveyFingerprints).toEqual(initialReceipts);
+		expect(reopened.workspace.completions).toEqual(initial.workspace.completions);
 
 		await workbench.prompt(
 			harness,
@@ -1531,12 +1553,11 @@ describe("threat-model workbench with the Orders project", () => {
 		);
 		const half = await workbench.load();
 		const fingerprint = (stored: typeof half, stage: "S1" | "S2") =>
-			stored.workspace.surveyFingerprints?.find((receipt) => receipt.scopeId === root && receipt.stage === stage)
-				?.fingerprint;
+			recordedSurveyFingerprints(stored.workspace).get(root)?.[stage];
 		expect(fingerprint(half, "S1")).toMatch(/^[a-f0-9]{64}$/);
 		expect(fingerprint(half, "S1")).not.toBe(fingerprint(initial, "S1"));
 		expect(fingerprint(half, "S2")).toBe(fingerprint(initial, "S2"));
-		expect(half.workspace.snapshots.slice(rootCheckpoints.length).map(({ stage }) => stage)).toEqual(["S1"]);
+		expect(half.workspace.completions.slice(checkpoints.length).map(({ stage }) => stage)).toEqual(["S1"]);
 
 		await workbench.prompt(harness, "/threat-model regen", [
 			(context) => {
@@ -1559,7 +1580,7 @@ describe("threat-model workbench with the Orders project", () => {
 		expect(fingerprint(regenerated, "S1")).toBe(fingerprint(half, "S1"));
 		expect(fingerprint(regenerated, "S2")).toMatch(/^[a-f0-9]{64}$/);
 		expect(fingerprint(regenerated, "S2")).not.toBe(fingerprint(half, "S2"));
-		expect(regenerated.workspace.snapshots.slice(rootCheckpoints.length).map(({ stage }) => stage)).toEqual([
+		expect(regenerated.workspace.completions.slice(checkpoints.length).map(({ stage }) => stage)).toEqual([
 			"S1",
 			"S2",
 			"S7",
@@ -1602,16 +1623,21 @@ describe("threat-model workbench with the Orders project", () => {
 		const workbench = await createWorkbench();
 		const harness = await workbench.open();
 		await workbench.prompt(harness, "/threat-model", generateRoot());
-		const drill = async (scopeId: string, drafts: Partial<Record<DraftStage, Partial<ModelRecords>>>) => {
+		const drill = async (
+			scopeId: string,
+			drafts: Partial<Record<DraftStage, Partial<ModelRecords>>>,
+			followUps: FauxResponseStep[] = [],
+		) => {
 			workbench.choices.push("Approve");
 			await workbench.prompt(harness, `Drill into ${scopeId}.`, [
 				call("tm_drill", { scopeId }),
 				textReply,
 				...stages.flatMap((stage) => stageSteps(stage, scopeId, () => drafts[stage] ?? {})),
+				...followUps,
 			]);
 			expect(getToolResult(harness, "tm_drill").details).toMatchObject({ status: "queued" });
 			const { workspace } = await workbench.load();
-			expect(workspace.snapshots.filter((entry) => entry.scopeId === scopeId).map(({ stage }) => stage)).toEqual(
+			expect(workspace.completions.filter((entry) => entry.scopeId === scopeId).map(({ stage }) => stage)).toEqual(
 				checkpoints,
 			);
 		};
@@ -1630,7 +1656,26 @@ describe("threat-model workbench with the Orders project", () => {
 				],
 			},
 		});
-		await drill(parsing, { S3: { scenarios: [leafScenario] } });
+		const leafControl: ControlObservation = {
+			...parsingControl,
+			id: "leaf-format-check",
+			scenarioId: leafScenario.id,
+			state: "unknown",
+		};
+		const leafImpact = { ...impact, id: "leaf-availability", scenarioId: leafScenario.id };
+		// S6 drafts no mitigation for the leaf: it is requested once more, then reported rather than counted as covered.
+		await drill(
+			parsing,
+			{
+				S3: { scenarios: [leafScenario] },
+				S4: { controlObservations: [leafControl] },
+				S5: { impactAssessments: [leafImpact] },
+			},
+			stageSteps("S6", parsing, () => ({})),
+		);
+		expect(workbench.alerts).toContain(
+			"warning: S6: the model left 1 scoped rows without a draft; review or regenerate them.",
+		);
 		workbench.input.push(["\t", "\t", "\t", "\x1b[B", "\x1b[A", "\x1b"]);
 		await workbench.prompt(harness, "/threat-model");
 		expect(workbench.screens.at(-1)).toContain("Order intake › JSON parsing");
@@ -1685,305 +1730,6 @@ describe("threat-model workbench with the Orders project", () => {
 		]);
 		expect(getMessageText(getToolResult(resumed, "tm_query"))).toContain(`scope.id: ${parsing}`);
 		expect((await workbench.load()).token).toBe(selected.token);
-	});
-
-	it("supports multi-word fuzzy jump across labels, IDs, scope labels, zones, contests, and decisions", async () => {
-		const workspace: ThreatModelWorkspace = {
-			version: 1,
-			flowGraph: {
-				version: 1,
-				project: {
-					name: "Orders",
-					root: "/orders-jump-fixture",
-					scannedAt: "2026-01-02T00:00:00.000Z",
-					gitBranch: "main",
-					fileCount: 0,
-					lineCount: 0,
-					durationMs: 0,
-					languages: [],
-				},
-				nodes: [],
-				edges: [],
-				files: [],
-				warnings: [],
-			},
-			rootScopeId: root,
-			focus: { scopeId: root, stage: "S1" },
-			records: {
-				scopes: [
-					{
-						id: root,
-						title: "Orders",
-						description: "Root orders scope.",
-						objectiveIds: [],
-						flowNodeIds: [],
-						evidenceIds: [],
-					},
-					{
-						id: "scope:billing",
-						parentId: root,
-						title: "Billing service",
-						description: "Billing ledger handling.",
-						objectiveIds: [],
-						flowNodeIds: [],
-						evidenceIds: [],
-					},
-				],
-				trustZones: [
-					{
-						id: "zone:payment-vault",
-						scopeId: root,
-						title: "Payment vault",
-						trustAssumptions: ["Vault keys stay isolated."],
-						flowNodeIds: [],
-						evidenceIds: [],
-					},
-					{
-						id: "zone:billing-ledger",
-						scopeId: "scope:billing",
-						title: "Ledger store",
-						trustAssumptions: ["Ledger writes are append-only."],
-						flowNodeIds: [],
-						evidenceIds: [],
-					},
-				],
-				objectives: [],
-				dataFlows: [],
-				scenarios: [],
-				controlObservations: [],
-				impactAssessments: [],
-				mitigationPriorities: [],
-				evidence: [],
-				contests: [
-					{
-						id: "contest:vault-audit",
-						scopeId: root,
-						target: { kind: "trust-zone", id: "zone:payment-vault" },
-						raisedBy: "Pi reviewer",
-						raisedAt: "2026-01-02T00:00:00.000Z",
-						concern: "Confirm encryption boundary",
-						evidenceIds: [],
-					},
-				],
-				decisions: [
-					{
-						id: "decision:vault-accept",
-						scopeId: root,
-						target: { kind: "trust-zone", id: "zone:payment-vault" },
-						decidedBy: "Pi reviewer",
-						decidedAt: "2026-01-02T00:00:00.000Z",
-						outcome: "revise",
-						rationale: "Accepted vault scope",
-						evidenceIds: [],
-					},
-				],
-			},
-			snapshots: [],
-		};
-		const tui = { terminal: { rows: 30 }, requestRender: vi.fn() } as unknown as TUI;
-		const keys = new KeybindingsManager();
-		const ui = createTestUiContext({
-			custom: async (factory) => {
-				const done = vi.fn();
-				const inspector = await factory(tui, theme, keys, done);
-				const press = (...inputs: string[]) => {
-					for (const key of inputs) inspector.handleInput?.(key);
-					return stripTerminalSequences(inspector.render(110).join("\n"));
-				};
-				// Multi-word fuzzy match across scopeLabel ("Billing service") + label/displayId ("Ledger store").
-				const multiWord = press(":", ..."billing ledger", "\r");
-				expect(multiWord).toContain("Threat model · DFD");
-				expect(multiWord).toContain("Orders › Billing service");
-				expect(multiWord).toContain("trust-zone zone:billing-ledger ·");
-
-				// Trust zone (~), contest (?), and decision (=) categories in Jump.
-				const zoneScreen = press(":", ..."~payment vault", "\r");
-				expect(zoneScreen).toContain("Threat model · DFD");
-				expect(zoneScreen).toContain("trust-zone zone:payment-vault ·");
-
-				const contestScreen = press(":", ..."?encryption boundary", "\r");
-				expect(contestScreen).toContain("Threat model · Decisions");
-				expect(contestScreen).toContain("Confirm encryption boundary");
-
-				const decisionScreen = press(":", ..."=accepted vault", "\r");
-				expect(decisionScreen).toContain("Threat model · Decisions");
-				expect(decisionScreen).toContain("Accepted vault scope");
-
-				press("\x1b", "\x1b");
-				expect(done).toHaveBeenCalledOnce();
-				return done.mock.calls[0][0];
-			},
-		});
-		const harness = await createHarness({ withConfiguredAuth: false });
-		cleanups.push(harness.cleanup);
-		await harness.session.bindExtensions({ mode: "tui", uiContext: ui });
-		await inspectThreatModel(harness.session.extensionRunner.createContext(), workspace, {});
-	});
-
-	it("scrolls Ego navigation past the viewport cap and navigates Mermaid shards with Left/Right without popping scope", async () => {
-		const childScopeId = "scope:hub-child";
-		const peerCount = 30;
-		const peerNodes = Array.from({ length: peerCount }, (_, index) => {
-			const suffix = String(index + 1).padStart(2, "0");
-			return {
-				id: `node:peer-${suffix}`,
-				label: `Peer ${suffix}`,
-				kind: "process" as const,
-				boundary: "project" as const,
-				description: `Peer component ${suffix}`,
-				files: [],
-				technologies: [],
-			};
-		});
-		const hubNode = {
-			id: "node:hub",
-			label: "Hub",
-			kind: "process" as const,
-			boundary: "project" as const,
-			description: "Central hub component",
-			files: [],
-			technologies: [],
-		};
-		const edges = peerNodes.map((peer, index) => {
-			const suffix = String(index + 1).padStart(2, "0");
-			return {
-				id: `edge:hub-${suffix}`,
-				label: `Write ${suffix}`,
-				source: hubNode.id,
-				target: peer.id,
-				kind: "write" as const,
-				confidence: "detected" as const,
-				count: 1,
-				evidence: [],
-			};
-		});
-		const dataFlows = edges.map((edge, index) => {
-			const suffix = String(index + 1).padStart(2, "0");
-			return {
-				id: `flow:hub-${suffix}`,
-				scopeId: childScopeId,
-				title: `Hub flow ${suffix}`,
-				sourceZoneId: "zone:hub",
-				targetZoneId: "zone:peers",
-				dataCategories: ["Events"],
-				flowEdgeIds: [edge.id],
-				evidenceIds: [],
-			};
-		});
-		const workspace: ThreatModelWorkspace = {
-			version: 1,
-			flowGraph: {
-				version: 1,
-				project: {
-					name: "Hub",
-					root: "/hub-ego-fixture",
-					scannedAt: "2026-01-02T00:00:00.000Z",
-					gitBranch: "main",
-					fileCount: 0,
-					lineCount: 0,
-					durationMs: 0,
-					languages: [],
-				},
-				nodes: [hubNode, ...peerNodes],
-				edges,
-				files: [],
-				warnings: [],
-			},
-			rootScopeId: root,
-			focus: { scopeId: childScopeId, stage: "S2", record: { kind: "data-flow", id: "flow:hub-01" } },
-			records: {
-				scopes: [
-					{
-						id: root,
-						title: "Root",
-						description: "Root scope",
-						objectiveIds: [],
-						flowNodeIds: [],
-						evidenceIds: [],
-					},
-					{
-						id: childScopeId,
-						parentId: root,
-						title: "Hub child",
-						description: "Child scope with many one-hop peers",
-						objectiveIds: [],
-						flowNodeIds: [hubNode.id, ...peerNodes.map(({ id }) => id)],
-						evidenceIds: [],
-					},
-				],
-				trustZones: [
-					{
-						id: "zone:hub",
-						scopeId: childScopeId,
-						title: "Hub zone",
-						trustAssumptions: [],
-						flowNodeIds: [hubNode.id],
-						evidenceIds: [],
-					},
-					{
-						id: "zone:peers",
-						scopeId: childScopeId,
-						title: "Peer zone",
-						trustAssumptions: [],
-						flowNodeIds: peerNodes.map(({ id }) => id),
-						evidenceIds: [],
-					},
-				],
-				objectives: [],
-				dataFlows,
-				scenarios: [],
-				controlObservations: [],
-				impactAssessments: [],
-				mitigationPriorities: [],
-				evidence: [],
-				contests: [],
-				decisions: [],
-			},
-			snapshots: [],
-		};
-		const tui = { terminal: { rows: 24 }, requestRender: vi.fn() } as unknown as TUI;
-		const keys = new KeybindingsManager();
-		const ui = createTestUiContext({
-			custom: async (factory) => {
-				const done = vi.fn();
-				const inspector = await factory(tui, theme, keys, done);
-				const press = (...inputs: string[]) => {
-					for (const key of inputs) inspector.handleInput?.(key);
-					return stripTerminalSequences(inspector.render(110).join("\n"));
-				};
-				// Child scopes open DFD in Level 2 Scope; pressing "m" once enters Ego mode.
-				const egoStart = press("m");
-				expect(egoStart).toContain("Ego · one hop");
-				expect(egoStart).toContain("Root › Hub child");
-				// Scroll down across all 30 one-hop flows, well past the ~10-row diagram viewport cap.
-				const egoEnd = press(...Array.from({ length: peerCount - 1 }, () => "\x1b[B"));
-				expect(egoEnd).toContain("→ Boundary: Hub zone → Peer zone · Hub flow 30");
-
-				// Enter Mermaid mode (31 nodes > 20 => 2 shards) and step shards with Right/Left without leaving Hub child.
-				const mermaidInitial = press("m");
-				expect(mermaidInitial).toContain("Threat model · DFD · Mermaid");
-				expect(mermaidInitial).toContain("Root › Hub child");
-				const initialShard = /DFD (\d+)\/(\d+)/.exec(mermaidInitial);
-				expect(initialShard).not.toBeNull();
-				expect(Number(initialShard?.[2])).toBeGreaterThanOrEqual(2);
-
-				const afterRight = press("\x1b[C");
-				expect(afterRight).toContain("Root › Hub child");
-				expect(/DFD (\d+)\/(\d+)/.exec(afterRight)?.[1]).not.toBe(initialShard?.[1]);
-
-				const afterLeft = press("\x1b[D");
-				expect(afterLeft).toContain("Root › Hub child");
-				expect(/DFD (\d+)\/(\d+)/.exec(afterLeft)?.[1]).toBe(initialShard?.[1]);
-
-				press("\x1b", "\x1b");
-				expect(done).toHaveBeenCalledOnce();
-				return done.mock.calls[0][0];
-			},
-		});
-		const harness = await createHarness({ withConfiguredAuth: false });
-		cleanups.push(harness.cleanup);
-		await harness.session.bindExtensions({ mode: "tui", uiContext: ui });
-		await inspectThreatModel(harness.session.extensionRunner.createContext(), workspace, {});
 	});
 
 	it("skips focus grounding on Ask Pi Turn 1, restores it on Turn 2, and resumes or refreshes /threat-model by token", async () => {
@@ -2173,7 +1919,7 @@ describe("threat-model workbench with the Orders project", () => {
 				async (screen) => {
 					expect(screen).toContain("[3 Scenarios]");
 					expect(screen).toContain("Search: predictable");
-					expect(screen).toContain(`Open contest: Pi reviewer · ${contestNote}`);
+					expect(screen).toContain(`Open contest: ${reviewer} · ${contestNote}`);
 				},
 				"r",
 			],
@@ -2181,7 +1927,7 @@ describe("threat-model workbench with the Orders project", () => {
 				async (screen) => {
 					expect(screen).toContain("[3 Scenarios]");
 					expect(screen).toContain("Search: predictable");
-					expect(screen).toContain(`Open contest: Pi reviewer · ${contestNote}`);
+					expect(screen).toContain(`Open contest: ${reviewer} · ${contestNote}`);
 				},
 				"\x1b",
 				"\x1b",

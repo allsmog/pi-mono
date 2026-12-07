@@ -1,6 +1,4 @@
-import { createHash } from "node:crypto";
-import { mkdir, mkdtemp, realpath, rm, symlink, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import {
 	fauxAssistantMessage,
@@ -8,10 +6,11 @@ import {
 	getCurrentSystemPrompt,
 	type TranscriptContext,
 } from "@earendil-works/pi-ai";
-import { type FlowGraph, type Scope, WorkspaceStore } from "@earendil-works/pi-threat-model";
-import { afterEach, describe, expect, it, vi } from "vitest";
-import threatModelExtension from "../src/extensions/threat-model/index.ts";
-import { createHarness, createTestUiContext, getMessageText } from "./suite/harness.ts";
+import { afterEach, describe, expect, it } from "vitest";
+import type { FlowGraph } from "../src/flow/types.ts";
+import type { Scope } from "../src/threat-model/architecture.ts";
+import { createTestUiContext, getMessageText } from "./suite/harness.ts";
+import { bindProjectHarness, type Cleanups, threatModelProject } from "./threat-model-fixtures.ts";
 
 const ioKinds = new Set(["read", "write", "input", "output", "network", "event"]);
 const groups = Array.from({ length: 16 }, (_, index) => `packages/archive-module-${String(index).padStart(2, "0")}`);
@@ -33,16 +32,14 @@ const objective = {
 	description: "Review the intended report generation and archive boundaries.",
 	evidenceIds: [],
 };
-const cleanups: Array<() => void | Promise<void>> = [];
+const cleanups: Cleanups = [];
 
 afterEach(async () => {
 	for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
 });
 
 async function setup(kind: "dense" | "pure") {
-	const base = await realpath(await mkdtemp(join(tmpdir(), "pi-threat-model-scale-")));
-	cleanups.push(() => rm(base, { recursive: true, force: true }));
-	const project = join(base, "report-archive");
+	const { project, store } = await threatModelProject("report-archive", cleanups);
 	await mkdir(project);
 	await writeFile(join(project, "package.json"), JSON.stringify({ name: "report-archive", private: true }));
 	// These files are only fed to the static analyzer; none are imported or executed by the test.
@@ -57,23 +54,9 @@ async function setup(kind: "dense" | "pure") {
 			await writeFile(join(directory, `format-${offset}.js`), `export { format } from "../${next}/report.js";\n`);
 		}
 	}
-	const config = join(base, "agent");
-	vi.stubEnv("PI_CODING_AGENT_DIR", config);
-	const key = createHash("sha256").update(project).digest("hex");
-	const store = new WorkspaceStore(join(config, "threat-model"), key);
-	const harness = await createHarness({
-		extensionFactories: [threatModelExtension],
-		initialActiveToolNames: ["read"],
-	});
-	cleanups.push(harness.cleanup);
-	await rm(harness.tempDir, { recursive: true });
-	await symlink(project, harness.tempDir, "junction");
 	const alerts: string[] = [];
-	await harness.session.bindExtensions({
-		mode: "tui",
-		uiContext: createTestUiContext({ notify: (message, level) => alerts.push(`${level}: ${message}`) }),
-		onError: ({ error }) => alerts.push(error),
-	});
+	const ui = createTestUiContext({ notify: (message, level) => alerts.push(`${level}: ${message}`) });
+	const harness = await bindProjectHarness(project, ui, cleanups, { onError: ({ error }) => alerts.push(error) });
 	return {
 		harness,
 		alerts,
@@ -116,7 +99,7 @@ describe("offline threat-model survey at scale", () => {
 			async (context) => {
 				try {
 					const baseline = await load();
-					expect(baseline.snapshots).toMatchObject([{ stage: "S1", kind: "seed" }]);
+					expect(baseline.completions).toEqual([]);
 					const scope = baseline.records.scopes.find(({ id }) => id === baseline.rootScopeId)!;
 					seeded = scope;
 					const { inventory } = readInventory(context, "S1");
@@ -143,7 +126,7 @@ describe("offline threat-model survey at scale", () => {
 					expect(seeded).toBeDefined();
 					const baseline = seeded!;
 					const workspace = await load();
-					expect(workspace.snapshots.map(({ stage }) => stage)).toEqual(["S1", "S1"]);
+					expect(workspace.completions.map(({ stage }) => stage)).toEqual(["S1"]);
 					expect(workspace.records.scopes.find(({ id }) => id === baseline.id)).toEqual({
 						...baseline,
 						objectiveIds: [objective.id],
@@ -202,16 +185,7 @@ describe("offline threat-model survey at scale", () => {
 		expect(verifiedCoverage).toBe(true);
 		expect(alerts).toEqual([]);
 		expect(harness.getPendingResponseCount()).toBe(0);
-		expect((await load()).snapshots.map(({ stage }) => stage)).toEqual([
-			"S1",
-			"S1",
-			"S2",
-			"S3",
-			"S4",
-			"S5",
-			"S6",
-			"S7",
-		]);
+		expect((await load()).completions.map(({ stage }) => stage)).toEqual(["S1", "S2", "S3", "S4", "S5", "S6", "S7"]);
 	});
 
 	it("shows exact zero movement for a pure workspace with structural dependencies", async () => {
@@ -238,6 +212,6 @@ describe("offline threat-model survey at scale", () => {
 		expect(workspace.flowGraph.edges).toHaveLength(16);
 		expect(new Set(workspace.flowGraph.edges.map(({ kind }) => kind))).toEqual(new Set(["dependency"]));
 		expect(workspace.records.dataFlows).toEqual([]);
-		expect(workspace.snapshots.map(({ stage }) => stage)).toEqual(["S1", "S1", "S2", "S3", "S4", "S5", "S6", "S7"]);
+		expect(workspace.completions.map(({ stage }) => stage)).toEqual(["S1", "S2", "S3", "S4", "S5", "S6", "S7"]);
 	});
 });

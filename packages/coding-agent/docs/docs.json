@@ -103,6 +103,10 @@
             {
               "title": "Explore Project Flow",
               "path": "project-flow.md"
+            },
+            {
+              "title": "Model Threats",
+              "path": "threat-model.md"
             }
           ]
         },

@@ -1,15 +1,12 @@
-import { createHash } from "node:crypto";
-import { access, chmod, mkdir, mkdtemp, realpath, rm, symlink, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { access, chmod, mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { fauxAssistantMessage } from "@earendil-works/pi-ai";
-import { WorkspaceStore } from "@earendil-works/pi-threat-model";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import threatModelExtension from "../src/extensions/threat-model/index.ts";
-import { createHarness, createTestUiContext } from "./suite/harness.ts";
+import { createTestUiContext } from "./suite/harness.ts";
+import { bindProjectHarness, type Cleanups, threatModelProject } from "./threat-model-fixtures.ts";
 
 const commit = "0123456789abcdef0123456789abcdef01234567";
-const cleanups: Array<() => void | Promise<void>> = [];
+const cleanups: Cleanups = [];
 
 afterEach(async () => {
 	for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
@@ -28,34 +25,20 @@ async function hostileConfig(gitDir: string, marker: string): Promise<void> {
 }
 
 async function setup(layout: (base: string, project: string, marker: string) => Promise<void>) {
-	const base = await realpath(await mkdtemp(join(tmpdir(), "pi-threat-model-git-probe-")));
-	cleanups.push(() => rm(base, { recursive: true, force: true }));
-	const project = join(base, "notes");
+	const { base, project, store } = await threatModelProject("notes", cleanups);
 	const marker = join(base, "fsmonitor-ran");
 	await mkdir(project);
 	await writeFile(join(project, "package.json"), JSON.stringify({ name: "notes", private: true }));
 	await writeFile(join(project, "index.js"), 'export const title = "Notes";\n');
 	await writeFile(join(project, ".gitattributes"), "* filter=notes\n");
 	await layout(base, project, marker);
-	const config = join(base, "agent");
-	vi.stubEnv("PI_CODING_AGENT_DIR", config);
-	const store = new WorkspaceStore(join(config, "threat-model"), createHash("sha256").update(project).digest("hex"));
-	const harness = await createHarness({
-		extensionFactories: [threatModelExtension],
-		initialActiveToolNames: ["read"],
-	});
-	cleanups.push(harness.cleanup);
-	await rm(harness.tempDir, { recursive: true });
-	await symlink(project, harness.tempDir, "junction");
 	const statuses: string[] = [];
-	await harness.session.bindExtensions({
-		mode: "tui",
-		uiContext: createTestUiContext({
-			setStatus: (_key, text) => {
-				if (text !== undefined) statuses.push(text);
-			},
-		}),
+	const ui = createTestUiContext({
+		setStatus: (_key, text) => {
+			if (text !== undefined) statuses.push(text);
+		},
 	});
+	const harness = await bindProjectHarness(project, ui, cleanups);
 	const markerExists = () =>
 		access(marker).then(
 			() => true,

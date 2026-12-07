@@ -1,19 +1,18 @@
 import { createHash } from "node:crypto";
-import { chmod, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Type } from "typebox";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { FlowGraph } from "../../threat-model/src/flow-graph.ts";
-import { sanitizeToolResult } from "../../threat-model/src/security/result-sanitizer.ts";
-import { verifyEvidence } from "../../threat-model/src/verify/evidence-verifier.ts";
 import { ENV_AGENT_DIR } from "../src/config.ts";
 import type { AgentSessionRuntime } from "../src/core/agent-session-runtime.ts";
 import type { ExtensionFactory, InlineExtension } from "../src/core/extensions/types.ts";
 import { restoreStdout } from "../src/core/output-guard.ts";
 import { ProjectTrustStore } from "../src/core/trust-manager.ts";
-import { analyzeProjectFlow } from "../src/flow/project-analysis.ts";
+import type { FlowGraph } from "../src/flow/types.ts";
 import { main } from "../src/main.ts";
+import { sanitizeToolResult } from "../src/threat-model/security/result-sanitizer.ts";
+import { verifyEvidence } from "../src/threat-model/verify/evidence-verifier.ts";
 
 const fixtures = vi.hoisted(() => ({
 	builtInExtensions: [] as InlineExtension[],
@@ -222,59 +221,4 @@ describe("threat-model isolation policy", () => {
 		expect(text).not.toContain(literal);
 		expect(truncated).toBe(false);
 	});
-
-	it.skipIf(process.platform === "win32")(
-		"scopes the static analysis child to a private home and allowed runtime variables",
-		async () => {
-			const analyzerHome = join(agentDir, "cache", "codeboarding-static-home");
-			const executable = join(root, "notes-analyzer");
-			const observation = join(root, "child-environment.json");
-			const omitted = ["OPENAI_API_KEY", "OPENAI_BASE_URL", "AGENT_MODEL", "XDG_CONFIG_HOME", "NOTES_FIXTURE_VALUE"];
-			for (const key of omitted) vi.stubEnv(key, "synthetic-parent-value");
-			vi.stubEnv("HOME", join(root, "user-home"));
-			vi.stubEnv("USERPROFILE", join(root, "user-home"));
-			vi.stubEnv("PI_CODEBOARDING_PYTHON", executable);
-			vi.stubEnv("PI_CODEBOARDING_TOOLS_DIR", "");
-			vi.stubEnv("PYTHON_DOTENV_DISABLED", "0");
-			await mkdir(join(agentDir, "codeboarding"));
-			await writeFile(
-				join(agentDir, "codeboarding", "bridge.py"),
-				"# Test executable stands in for the analyzer.\n",
-			);
-			const document = {
-				metadata: { format_version: "v1", generated_at: "2026-11-20T10:00:00Z", repo_name: "notes" },
-				description: "Inert static analysis fixture.",
-				files: {},
-				components: [],
-				components_relations: [],
-				edges: [],
-			};
-			await writeFile(
-				executable,
-				`#!${process.execPath}
-const { writeFileSync, statSync } = require("node:fs");
-const { join } = require("node:path");
-const { HOME, USERPROFILE, PATH, PYTHON_DOTENV_DISABLED } = process.env;
-const unexpected = ${JSON.stringify(omitted)}.filter((key) => key in process.env);
-writeFileSync(${JSON.stringify(observation)}, JSON.stringify({
-  HOME, USERPROFILE, PATH, PYTHON_DOTENV_DISABLED, unexpected, homeMode: statSync(HOME).mode & 0o777,
-}));
-const output = process.argv[process.argv.indexOf("--output-dir") + 1];
-writeFileSync(join(output, "analysis.json"), ${JSON.stringify(JSON.stringify(document))});
-`,
-			);
-			await chmod(executable, 0o700);
-
-			const graph = await analyzeProjectFlow(project, { mode: "static", allowRun: true });
-			expect(graph.analysis).toMatchObject({ mode: "static" });
-			expect(JSON.parse(await readFile(observation, "utf8"))).toEqual({
-				HOME: analyzerHome,
-				USERPROFILE: analyzerHome,
-				PATH: process.env.PATH,
-				PYTHON_DOTENV_DISABLED: "1",
-				unexpected: [],
-				homeMode: 0o700,
-			});
-		},
-	);
 });

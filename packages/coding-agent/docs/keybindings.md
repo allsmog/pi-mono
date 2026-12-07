@@ -198,10 +198,11 @@ Used inside the scoped models selector (opened via `/scoped-models`).
 
 Used inside the `/threat-model` workbench of the built-in `threat-model` extension. These keys apply only while the workbench is open.
 
+Review keys record a decision under the `threatModel.reviewer` setting, else the operating-system user name. Decisions are append-only; the latest one sets the item's review status. A model can raise contests but never records decisions. Outside the workbench, use `/threat-model review <record-id> accept|reject|defer|revise [note]` and `/threat-model resolve <contest-id> uphold|dismiss <note>`; see [Threat-model workbench](threat-model.md).
+
 | Keybinding id | Default | Description |
 |--------|---------|-------------|
 | `app.threatModel.triage` | `0` | Show triage |
-| `app.threatModel.jump` | `:` | Jump to a record or view |
 | `app.threatModel.scopes` | `1` | Show scopes |
 | `app.threatModel.dfd` | `2` | Show data flows |
 | `app.threatModel.scenarios` | `3` | Show scenarios |
@@ -221,7 +222,9 @@ Used inside the `/threat-model` workbench of the built-in `threat-model` extensi
 | `app.threatModel.exportHtml` | `o` | Export HTML to private Pi storage |
 | `app.threatModel.contest` | `c` | Contest selected item |
 | `app.threatModel.regenerate` | `r` | Regenerate |
-| `app.threatModel.panUp` | `alt+up` | Scroll diagram up |
-| `app.threatModel.panDown` | `alt+down` | Scroll diagram down |
-| `app.threatModel.panLeft` | `alt+left`, `ctrl+left` | Pan diagram left |
-| `app.threatModel.panRight` | `alt+right`, `ctrl+right` | Pan diagram right |
+| `app.threatModel.accept` | `y` | Accept selected item, with an optional note |
+| `app.threatModel.reject` | `x` | Reject selected item (asks for a reason) |
+| `app.threatModel.defer` | `d` | Defer selected item, with an optional reason |
+| `app.threatModel.requestRevision` | `e` | Request a revision of selected item (asks for a note) |
+| `app.threatModel.resolveContest` | `shift+c` | Resolve the selected open contest: uphold or dismiss, with a note |
+| `app.threatModel.reviewFilter` | `u` | Cycle review-status filters (Needs review, Draft, Revision requested, Accepted, Rejected, Deferred, Edited) |

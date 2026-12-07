@@ -119,10 +119,10 @@ describe("CodeBoarding analysis import", () => {
 	}
 
 	it("retains the genuine hierarchy, leaf relations, scoped relations and Go call-site evidence", async () => {
-		const graph = await importCodeboardingAnalysis(project, analysis(), { mode: "static" });
+		const graph = await importCodeboardingAnalysis(project, analysis());
 		expect(graph.analysis).toMatchObject({
 			engine: "codeboarding",
-			mode: "static",
+			mode: "architecture",
 			summary: "A source-backed call graph.",
 		});
 		expect(graph.project).toMatchObject({ root: project, fileCount: 3, lineCount: 15, languages: ["Go"] });
@@ -218,9 +218,9 @@ describe("CodeBoarding analysis import", () => {
 
 	it("loads a disk artifact and records its source path", async () => {
 		await write(".codeboarding/analysis.json", JSON.stringify(analysis()));
-		const graph = await loadCodeboardingAnalysis(project, undefined, { mode: "static" });
+		const graph = await loadCodeboardingAnalysis(project);
 		expect(graph.analysis?.sourcePath).toBe(join(project, ".codeboarding", "analysis.json"));
-		expect(graph.analysis?.mode).toBe("static");
+		expect(graph.analysis?.mode).toBe("architecture");
 		await write(".codeboarding/analysis.json", "{ invalid");
 		await expect(loadCodeboardingAnalysis(project)).rejects.toThrow("not valid JSON");
 	});
@@ -386,4 +386,31 @@ describe("CodeBoarding analysis import", () => {
 		expect(serialized).not.toContain("\\u0007");
 		expect(serialized).toContain("[redacted]");
 	});
+
+	// Relations that share a component pair used to rescan all of that pair's method edges once per relation.
+	it("imports many relations and method edges between one component pair in linear time", async () => {
+		const callers = Array.from({ length: 250 }, (_, index) => `caller${index}`);
+		const callees = Array.from({ length: 200 }, (_, index) => `callee${index}`);
+		const methods: Record<string, MethodRow> = {};
+		for (const id of [...callers, ...callees]) methods[id] = [1, 1, "function", "", id];
+		const edges = callers.flatMap((source) => callees.map((target): EdgeRow => [source, target, [[1, 0]]]));
+		const document = {
+			...analysis(),
+			// Upstream's empty path holds unresolved symbols, so the import reads no source files.
+			files: { "": { content_hash: "", module_hash: "", methods } },
+			components: [
+				component("callers", callers),
+				component("callees", callees),
+				...Array.from({ length: 998 }, (_, index) => component(`idle${index}`, [])),
+			],
+			components_relations: edges.map(([source, target]) => relation("callers", "callees", [[source, target]])),
+			edges,
+		};
+		const started = performance.now();
+		const graph = await importCodeboardingAnalysis(project, document);
+		expect(performance.now() - started).toBeLessThan(2000);
+		expect(graph.nodes).toHaveLength(1000);
+		expect(graph.edges).toHaveLength(50_000);
+		expect(graph.edges[49_999]).toMatchObject({ kind: "call", confidence: "detected", count: 50_000 });
+	}, 30_000);
 });

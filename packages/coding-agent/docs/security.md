@@ -97,6 +97,28 @@ Use `--approve` or `--no-approve` when an automated run needs an explicit one-ti
 
 User-level settings, credentials, model configuration, and session storage still apply, and the selected model provider still receives the analysis prompts and the source excerpts the extension reads. Analysis mode limits what Pi loads from the folder; it is not a sandbox. Combine it with an [isolated environment](#choose-how-to-run-pi) when the folder may be hostile.
 
+#### Drafting cost bound
+
+A hostile or very large repository cannot make one drafting run send an unbounded number of model requests. For each stage or paired pass, one run:
+
+- sends at most 16 coverage requests (stages S3 to S6 and the A1 and A2 passes), in waves of up to 4 parallel requests. S1, S2, and the D1 pass send one request.
+- gives each request 1 model turn for S5 and S6, 2 turns (one repair) for the A1 and A2 passes and the control-evidence step, up to 4 turns for D1, and up to 10 turns for S1 to S4 drafted on their own. A request makes at most 32 tool calls (12 for D1).
+- adds at most 4 control-evidence requests after the A1 pass.
+- stops each request and each wave after 300 seconds, and each model turn after 90 seconds without output.
+
+A stage that reaches its request limit (`TM_STAGE_ROUND_LIMIT`) saves the drafts validated so far without marking the stage complete. Choose **Resume generation** in `/threat-model` to draft the next bounded round, or run `/threat-model drill <scope-id>` to work on a smaller scope. See [Threat-model workbench](threat-model.md) for the stages.
+
+#### The threat-model workbench and project trust
+
+`/threat-model` does not check project trust, and a folder without protected resources counts as trusted. The workbench therefore relies on these rules in every mode:
+
+- It runs no repository tooling. It reads Git branch and commit from Git's files instead of running Git, which could run hooks or `core.fsmonitor` from the repository's config. It never imports a CodeBoarding analysis.
+- Stage drafting uses its own system prompt, without context files, `SYSTEM.md`, or skills. Source and manifest excerpts are bounded, redacted, and labeled as untrusted data. Files with secret-looking names (`.env`, keys, credential stores) are never read.
+- **Ask Pi** hands a question to the main chat and limits its tools to the `tm_*` tools and `read`, `grep`, `find`, and `ls`. While the handoff lasts, those four tools refuse paths outside the project, including `~` and absolute paths, `..`, symlinks that lead outside, and Pi's agent directory. They also refuse secret-looking paths, drop `grep` matches from such files, and redact credentials in their output. In analysis mode these built-in tools are disabled entirely.
+- Context files such as `AGENTS.md` come from the repository and load whatever the project trust. Handoff chat leaves out every context file outside Pi's agent directory until you confirm, once per project and session, that the workbench may use them. Without an interactive UI they stay out. Analysis mode loads no context files, so it never asks.
+
+Redaction and path checks reduce what a hostile repository can steer the model into reading or repeating. They are not an isolation boundary.
+
 ## Reduce impact and improve recovery
 
 These practices do not replace isolation, but they reduce exposure or make recovery easier:

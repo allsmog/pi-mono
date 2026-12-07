@@ -169,7 +169,6 @@ const APP_KEYBINDINGS = {
 		description: "Tree filter: cycle backward",
 	},
 	"app.threatModel.triage": { defaultKeys: "0", description: "Threat model: show triage" },
-	"app.threatModel.jump": { defaultKeys: ":", description: "Threat model: jump to a record or view" },
 	"app.threatModel.scopes": { defaultKeys: "1", description: "Threat model: show scopes" },
 	"app.threatModel.dfd": { defaultKeys: "2", description: "Threat model: show data flows" },
 	"app.threatModel.scenarios": { defaultKeys: "3", description: "Threat model: show scenarios" },
@@ -204,22 +203,18 @@ const APP_KEYBINDINGS = {
 		defaultKeys: "r",
 		description: "Threat model: regenerate",
 	},
-	"app.threatModel.panUp": {
-		defaultKeys: "alt+up",
-		description: "Threat model: scroll diagram up",
+	"app.threatModel.accept": { defaultKeys: "y", description: "Threat model: accept selected item" },
+	"app.threatModel.reject": { defaultKeys: "x", description: "Threat model: reject selected item" },
+	"app.threatModel.defer": { defaultKeys: "d", description: "Threat model: defer selected item" },
+	"app.threatModel.requestRevision": {
+		defaultKeys: "e",
+		description: "Threat model: request a revision of selected item",
 	},
-	"app.threatModel.panDown": {
-		defaultKeys: "alt+down",
-		description: "Threat model: scroll diagram down",
+	"app.threatModel.resolveContest": {
+		defaultKeys: "shift+c",
+		description: "Threat model: resolve the selected open contest",
 	},
-	"app.threatModel.panLeft": {
-		defaultKeys: ["alt+left", "ctrl+left"],
-		description: "Threat model: pan diagram left",
-	},
-	"app.threatModel.panRight": {
-		defaultKeys: ["alt+right", "ctrl+right"],
-		description: "Threat model: pan diagram right",
-	},
+	"app.threatModel.reviewFilter": { defaultKeys: "u", description: "Threat model: cycle review-status filters" },
 } as const satisfies KeybindingDefinitions;
 
 export type AppKeybinding = keyof typeof APP_KEYBINDINGS;

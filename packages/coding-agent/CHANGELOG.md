@@ -5,15 +5,16 @@
 ### Breaking Changes
 
 - Extension components: `render()` now returns `readonly string[]`, and `Container` returns the same cached array while its children are unchanged. Extensions that modify render output in place, including `super.render()` in a `Container` subclass or an embedded component's output, must copy it first ([#9549](https://github.com/earendil-works/pi/issues/9549))
-- `/flow` and `--flow` now open saved results or the quick scan only and never start an analysis. Model-assisted CodeBoarding analysis moved to `/flow full`; `/flow static` and `/flow full` require a trusted project and an explicit confirmation, and refuse to run in print, JSON, and RPC sessions
 
 ### Added
 
 - Added `deepseek-v4.1-flash` and `deepseek-v4.1-flash-1017` to the Qwen Token Plan Individual providers, and per-plan key variables `QWEN_TOKEN_PLAN_TEAM_API_KEY`, `QWEN_TOKEN_PLAN_TEAM_CN_API_KEY`, `QWEN_TOKEN_PLAN_INDIVIDUAL_API_KEY`, and `QWEN_TOKEN_PLAN_INDIVIDUAL_CN_API_KEY`; the shared `QWEN_TOKEN_PLAN_API_KEY` and `QWEN_TOKEN_PLAN_CN_API_KEY` still work ([#11773](https://github.com/earendil-works/pi/issues/11773))
-- Added the project flow explorer: `pi flow` and `/flow quick|web` run a bounded built-in I/O scanner with a local browser view, and `/flow`, `/flow static`, and `/flow full` show CodeBoarding analysis in a native terminal screen (see [docs/project-flow.md](docs/project-flow.md))
-- Added the `/threat-model` workbench and `--analysis-mode`, which loads only the threat-model built-in with no project settings, context files, skills, packages, or built-in tools (see [docs/security.md](docs/security.md))
+- Added the project flow explorer. `/flow` opens a native terminal view of the repository's committed CodeBoarding `.codeboarding/analysis.json`, after a confirmation asked once per project per session, or else a bounded built-in quick scan; `/flow quick` always shows the quick scan, and `--flow` opens the view at startup. The quick scan follows imports and aliases in TypeScript, JavaScript, Python, and Rust, tracks database, HTTP, queue, cloud, and server clients within files and across project imports, and reports their I/O and the module dependencies between components. It reads files only, honors `.gitignore` in linear time with rule and evaluation limits, and never runs Git or project code (see [docs/project-flow.md](docs/project-flow.md))
+- Added the `/threat-model` workbench: staged, model-drafted threat models stored per project in SQLite, with evidence checked against source hashes, bounded drafting that can be resumed, control classification from verified source snippets, and Markdown and HTML exports with provenance (including the provider, model, and Pi version behind each stage), review status, and evidence freshness. Reviewers accept, reject, defer, request revisions, and resolve contests from the inspector or with `/threat-model review` and `/threat-model resolve`; decisions are recorded under the `threatModel.reviewer` setting or the OS user name, and models can raise contests but never record decisions. Ask Pi handoffs limit tools to threat-model tools and `read`, `grep`, `find`, and `ls` confined to the project, and withhold repository context files until confirmed (see [docs/threat-model.md](docs/threat-model.md))
+- Added `--analysis-mode`, which loads only the threat-model built-in with no project settings, context files, skills, packages, or built-in tools (see [docs/security.md](docs/security.md))
 - Added `--no-data-flow` and `--no-threat-model` to disable those built-ins for one run; `--analysis-mode` rejects `--no-threat-model`
-- Added `pi flow` to `pi --help` and documented the threat-model keybindings in [docs/keybindings.md](docs/keybindings.md)
+- Added the optional `ExtensionUIContext.openDisplayStream()` for display-only streamed output in the interactive chat (see [docs/extensions.md](docs/extensions.md#display-streams))
+- Added `app.threatModel.*` keybindings for the threat-model workbench (see [docs/keybindings.md](docs/keybindings.md))
 
 ### Changed
 
@@ -22,8 +23,6 @@
 - The default model for the `openai`, `azure`, and `openai-codex` providers is now GPT-6.2 Sol (`gpt-6.2-sol`) instead of GPT-6.1 Sol, at the same price
 - The find tool's path patterns are now relative to the search directory, like grep's `glob`: `src/*.ts` finds `src/a.ts` but no longer `pkg/src/a.ts`; use `**/src/*.ts` to match at any depth. Patterns without `/` still match file names at any depth ([#12066](https://github.com/earendil-works/pi/issues/12066))
 - The resume command printed on exit is now on its own line after `To resume this session:`, so it can be selected with a triple-click ([#12237](https://github.com/earendil-works/pi/issues/12237))
-- `ExtensionUIContext.openDisplayStream` is optional; SDK hosts may omit it and extensions should feature-detect it
-- The data-flow and threat-model built-ins and `pi flow` load their modules lazily
 
 ### Fixed
 
@@ -57,16 +56,6 @@
 - Fixed moving the cursor in a search field with Left, Right, Home or End moving the highlight back to the first entry in `/login`, `/logout`, `/model`, `/scoped-models`, `/resume`, `/settings`, the per-model settings model picker and `pi config` ([#12245](https://github.com/earendil-works/pi/issues/12245))
 - Fixed llama.cpp decision classifiers ignoring the image input that llama.cpp reports, such as Clef with its `mmproj`; `models.classify()` now sends their images to `/v1/systemone` ([#12282](https://github.com/earendil-works/pi/issues/12282))
 - Fixed `kill -TSTP` from outside pi stopping it without restoring the terminal, which left mouse tracking and the Kitty keyboard protocol on at the shell prompt and turned mouse movement into garbage input. pi now suspends as with Ctrl+Z and redraws on `fg` ([#12283](https://github.com/earendil-works/pi/pull/12283) by [@haoqixu](https://github.com/haoqixu))
-- Fixed `/threat-model` and the project flow scanners running `git` in the analyzed repository, where repository config such as `core.fsmonitor` or clean filters could execute commands; Git metadata is now read from `.git` files
-- Fixed `/threat-model` Ask Pi handoffs keeping write and shell tools active; handoffs are limited to threat-model and read-only tools until they end
-- Fixed `/threat-model` silently skipping scenarios past the per-stage caps in large scopes; remaining rows are drafted in further bounded batches, and a scope that cannot be covered fails instead of being saved as complete
-- Fixed parallel threat-model drafting batches failing the whole pass when they minted the same record ID
-- Fixed untrusted projects losing their project `AGENTS.md`/`CLAUDE.md` outside `--analysis-mode`, and trusted projects losing project-level `shellPath` and `shellCommandPrefix`
-- Fixed CodeBoarding runs having no overall timeout (`PI_CODEBOARDING_TIMEOUT_MS`), leaking temp directories, and blocking other extensions' startup under `--flow`; a repository-committed `.codeboarding/analysis.json` now loads only for trusted projects
-- Fixed quick-scan false positives from local modules named like `fs`/`http`, `Map.get`, and `RegExp.exec`, non-deterministic results when the file limit is hit, dropped hard-linked files and large directories, backticks in JSX text hiding later calls, and closing the flow server waiting for an in-flight scan
-- Fixed Mermaid flow exports using HTML entities instead of Mermaid entity codes
-- Fixed display streams stopping after compaction or `/tree` and re-rendering long output in quadratic time
-- Fixed the threat-model inspector re-sanitizing every record on navigation in large models, and Left being swallowed in single-shard Mermaid view
 
 ### Removed
 

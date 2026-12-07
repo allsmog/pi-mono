@@ -1,102 +1,58 @@
-import type { ThreatModelWorkspace } from "@earendil-works/pi-threat-model";
-import * as threatModel from "@earendil-works/pi-threat-model";
 import { type Component, stripTerminalSequences, type TUI } from "@earendil-works/pi-tui";
-import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { beforeAll, describe, expect, it, vi } from "vitest";
 import { KeybindingsManager } from "../src/core/keybindings.ts";
-import { inspectThreatModel } from "../src/extensions/threat-model/tui.ts";
 import { initTheme, theme } from "../src/modes/interactive/theme/theme.ts";
-import { createHarness, createTestUiContext } from "./suite/harness.ts";
+import * as resultSanitizer from "../src/threat-model/security/result-sanitizer.ts";
+import type { ThreatModelWorkspace } from "../src/threat-model/workspace.ts";
+import { createTestUiContext } from "./suite/harness.ts";
+import { inspectWorkspace, notesWorkspace } from "./threat-model-fixtures.ts";
 
-vi.mock("@earendil-works/pi-threat-model", async (importOriginal) => {
-	const actual = await importOriginal<typeof import("@earendil-works/pi-threat-model")>();
+vi.mock("../src/threat-model/security/result-sanitizer.ts", async (importOriginal) => {
+	const actual = await importOriginal<typeof resultSanitizer>();
 	return { ...actual, sanitizeToolResult: vi.fn(actual.sanitizeToolResult) };
 });
 
-const cleanups: Array<() => void> = [];
 beforeAll(() => initTheme("dark"));
-afterEach(() => {
-	for (const cleanup of cleanups.splice(0).reverse()) cleanup();
-});
 
+/** The notes workspace at S3 with one archive zone and flow, and `scenarioCount` scenarios each under contest. */
 function workspace(scenarioCount: number): ThreatModelWorkspace {
-	const scope = { objectiveIds: [], flowNodeIds: [], evidenceIds: [] };
-	return {
-		version: 1,
-		flowGraph: {
-			version: 1,
-			project: {
-				name: "Notes",
-				root: "/notes-fixture",
-				scannedAt: "2026-01-02T00:00:00.000Z",
-				gitBranch: "main",
-				fileCount: 0,
-				lineCount: 0,
-				durationMs: 0,
-				languages: [],
-			},
-			nodes: [],
-			edges: [],
-			files: [],
-			warnings: [],
+	const model = notesWorkspace("/notes-fixture");
+	model.focus = { scopeId: "notes", stage: "S3" };
+	const { records } = model;
+	records.trustZones = [{ ...records.trustZones[0], id: "archive-tray", scopeId: "archive", title: "Archive tray" }];
+	records.dataFlows = [
+		{
+			id: "draft-archive",
+			scopeId: "archive",
+			title: "Draft copy",
+			sourceZoneId: "archive-tray",
+			targetZoneId: "archive-tray",
+			dataCategories: ["Notes"],
+			flowEdgeIds: [],
+			evidenceIds: [],
 		},
-		rootScopeId: "notes",
-		focus: { scopeId: "notes", stage: "S3" },
-		records: {
-			scopes: [
-				{ id: "notes", title: "Notes", description: "Notebook", ...scope },
-				{ id: "archive", parentId: "notes", title: "Archive", description: "Archived notes", ...scope },
-			],
-			trustZones: [
-				{
-					id: "archive-tray",
-					scopeId: "archive",
-					title: "Archive tray",
-					trustAssumptions: [],
-					flowNodeIds: [],
-					evidenceIds: [],
-				},
-			],
-			objectives: [],
-			dataFlows: [
-				{
-					id: "draft-archive",
-					scopeId: "archive",
-					title: "Draft copy",
-					sourceZoneId: "archive-tray",
-					targetZoneId: "archive-tray",
-					dataCategories: ["Notes"],
-					flowEdgeIds: [],
-					evidenceIds: [],
-				},
-			],
-			scenarios: Array.from({ length: scenarioCount }, (_, index) => ({
-				id: `scenario-${index}`,
-				scopeId: "notes",
-				title: `Review notebook path ${index}`,
-				concern: `Notebook path ${index} has no stated retention period.`,
-				architecturalAssumptions: [],
-				objectiveIds: [],
-				trustZoneIds: [],
-				dataFlowIds: [],
-				evidenceIds: [],
-			})),
-			controlObservations: [],
-			impactAssessments: [],
-			mitigationPriorities: [],
-			evidence: [],
-			contests: Array.from({ length: scenarioCount }, (_, index) => ({
-				id: `contest-${index}`,
-				scopeId: "notes",
-				target: { kind: "scenario" as const, id: `scenario-${index}` },
-				raisedBy: "Pi reviewer",
-				concern: `Confirm path ${index}.`,
-				evidenceIds: [],
-				raisedAt: "2026-01-02T00:00:00.000Z",
-			})),
-			decisions: [],
-		},
-		snapshots: [],
-	};
+	];
+	records.scenarios = Array.from({ length: scenarioCount }, (_, index) => ({
+		id: `scenario-${index}`,
+		scopeId: "notes",
+		title: `Review notebook path ${index}`,
+		concern: `Notebook path ${index} has no stated retention period.`,
+		architecturalAssumptions: [],
+		objectiveIds: [],
+		trustZoneIds: [],
+		dataFlowIds: [],
+		evidenceIds: [],
+	}));
+	records.contests = Array.from({ length: scenarioCount }, (_, index) => ({
+		id: `contest-${index}`,
+		scopeId: "notes",
+		target: { kind: "scenario" as const, id: `scenario-${index}` },
+		raisedBy: "Pi reviewer",
+		concern: `Confirm path ${index}.`,
+		evidenceIds: [],
+		raisedAt: "2026-01-02T00:00:00.000Z",
+	}));
+	return model;
 }
 
 async function inspect(model: ThreatModelWorkspace, drive: (inspector: Component, frame: () => string) => void) {
@@ -108,15 +64,12 @@ async function inspect(model: ThreatModelWorkspace, drive: (inspector: Component
 			return undefined as never;
 		},
 	});
-	const harness = await createHarness({ withConfiguredAuth: false });
-	cleanups.push(harness.cleanup);
-	await harness.session.bindExtensions({ mode: "tui", uiContext: ui });
-	await inspectThreatModel(harness.session.extensionRunner.createContext(), model, {});
+	await inspectWorkspace(ui, model);
 }
 
 describe("threat-model inspector navigation", () => {
 	it("keeps sanitized display text for every record when switching views on a large model", async () => {
-		const sanitize = vi.mocked(threatModel.sanitizeToolResult);
+		const sanitize = vi.mocked(resultSanitizer.sanitizeToolResult);
 		const model = workspace(3_000);
 		await inspect(model, (inspector, frame) => {
 			const cycle = () => {
@@ -146,20 +99,29 @@ describe("threat-model inspector navigation", () => {
 		});
 	});
 
-	it("lets Left pop the scope in Mermaid mode when there is only one shard", async () => {
+	it("lets Left pop the scope from the DFD diagram", async () => {
 		const model = workspace(0);
 		model.focus = { scopeId: "archive", stage: "S2" };
 		await inspect(model, (inspector, frame) => {
-			// Scope → Ego → Mermaid.
-			inspector.handleInput?.("m");
-			inspector.handleInput?.("m");
-			const mermaid = frame();
-			expect(mermaid).toContain("Notes › Archive");
-			expect(mermaid).toContain("Mermaid");
+			const child = frame();
+			expect(child).toContain("Notes › Archive");
+			expect(child).toContain("Level 2 · Scope");
 			inspector.handleInput?.("\x1b[D");
 			const parent = frame();
 			expect(parent).not.toContain("Notes › Archive");
 			expect(parent).toContain("Level 1 · Zones");
+		});
+	});
+
+	it("shows a zero-width-joined emoji title as one emoji and drops bidi overrides", async () => {
+		const family = "👩\u200d👩\u200d👧\u200d👦";
+		const model = workspace(1);
+		model.records.scenarios[0].title = `${family} shared\u202e notebook`;
+		await inspect(model, (inspector, frame) => {
+			inspector.handleInput?.("3");
+			const scenarios = frame();
+			expect(scenarios).toContain(`Scenario: ${family} shared notebook`);
+			expect(scenarios).not.toContain("\u202e");
 		});
 	});
 });

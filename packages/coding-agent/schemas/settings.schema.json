@@ -648,6 +648,17 @@
         }
       }
     },
+    "threatModel": {
+      "type": "object",
+      "properties": {
+        "reviewer": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256,
+          "description": "Name recorded on threat-model review decisions and confirmed edits. Defaults to the operating-system user name."
+        }
+      }
+    },
     "sessionDir": {
       "type": "string",
       "description": "Custom session storage directory, in the same format as the --session-dir CLI flag."

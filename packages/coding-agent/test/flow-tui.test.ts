@@ -2,7 +2,7 @@ import { type Component, KeybindingsManager, TUI_KEYBINDINGS, visibleWidth } fro
 import { beforeEach, describe, expect, test, vi } from "vitest";
 import type { ExtensionContext } from "../src/core/extensions/types.ts";
 import { analyzeProjectFlow } from "../src/flow/project-analysis.ts";
-import { type FlowScreenMode, ProjectFlowScreen, ProjectFlowView, showProjectFlow } from "../src/flow/tui.ts";
+import { ProjectFlowScreen, ProjectFlowView, showProjectFlow } from "../src/flow/tui.ts";
 import type { FlowGraph } from "../src/flow/types.ts";
 
 vi.mock("../src/flow/project-analysis.ts", () => ({ analyzeProjectFlow: vi.fn() }));
@@ -157,7 +157,7 @@ describe("native project flow screen", () => {
 		nested.edges = [{ ...nested.edges[0], source: "handler", target: "save", kind: "flow", label: "Passes order" }];
 		const { view } = screen({ graph: nested });
 		let text = view.render(150).join("\n");
-		expect(text).toContain("CodeBoarding · architecture");
+		expect(text).toContain("CodeBoarding analysis");
 		expect(text).toContain("3 nodes · 1 visible relationships");
 		expect(text).not.toContain("Request handler");
 		view.handleInput("\x1b[B");
@@ -276,9 +276,9 @@ describe("native project flow analysis lifecycle", () => {
 	});
 
 	test.each([
-		"Install CodeBoarding to continue; /flow static uses its static engine.",
+		"This project has no regular .codeboarding/analysis.json file inside it.",
 		"Invalid CodeBoarding v1 analysis: missing edges.",
-	])("keeps an analysis error visible and retries fresh output: %s", async (message) => {
+	])("keeps an analysis error visible and retries: %s", async (message) => {
 		const analyze = vi
 			.fn<ConstructorParameters<typeof ProjectFlowView>[0]["analyze"]>()
 			.mockRejectedValueOnce(new Error(message))
@@ -287,15 +287,13 @@ describe("native project flow analysis lifecycle", () => {
 		await view.load();
 		expect(view.render(100).join("\n")).toContain(message);
 		expect(analyze).toHaveBeenCalledTimes(1);
-		expect(analyze.mock.calls[0][0].refresh).toBe(false);
 		view.handleInput("\r");
 		await vi.waitFor(() => expect(view.render(100).join("\n")).toContain("PROJECT OVERVIEW"));
 		expect(analyze).toHaveBeenCalledTimes(2);
-		expect(analyze.mock.calls[1][0].refresh).toBe(true);
 		view.close();
 	});
 
-	test("rescan requests fresh analysis and aborts the same lifecycle on close", async () => {
+	test("rescan analyzes again and aborts the same lifecycle on close", async () => {
 		const analyze = vi.fn<ConstructorParameters<typeof ProjectFlowView>[0]["analyze"]>().mockResolvedValue(graph());
 		const { view } = analysisView(analyze);
 		await view.load();
@@ -303,8 +301,6 @@ describe("native project flow analysis lifecycle", () => {
 		view.handleInput("\t");
 		view.handleInput("\r");
 		await vi.waitFor(() => expect(analyze).toHaveBeenCalledTimes(2));
-		expect(analyze.mock.calls[0][0].refresh).toBe(false);
-		expect(analyze.mock.calls[1][0].refresh).toBe(true);
 		view.close();
 		expect(analyze.mock.calls[1][0].signal.aborted).toBe(true);
 	});
@@ -324,7 +320,7 @@ describe("terminal height and large graphs", () => {
 	test.each([1, 2, 4, 5, 8, 12])("the analysis progress view never draws past a %i-row terminal", (rows) => {
 		const view = new ProjectFlowView({
 			project: "/project",
-			mode: "saved",
+			mode: "quick",
 			theme: { fg: (_color, text) => text, bold: (text) => text },
 			keybindings: new KeybindingsManager(TUI_KEYBINDINGS),
 			getRows: () => rows,
@@ -336,7 +332,7 @@ describe("terminal height and large graphs", () => {
 		expect(lines.length).toBeLessThanOrEqual(rows);
 		if (rows >= 5) {
 			expect(lines).toHaveLength(rows);
-			expect(lines.join("\n")).toContain("Saved analysis");
+			expect(lines.join("\n")).toContain("Quick source scan");
 		}
 		view.close();
 	});
@@ -367,17 +363,16 @@ describe("terminal height and large graphs", () => {
 	});
 });
 
-describe("showProjectFlow analysis authorization", () => {
+describe("showProjectFlow analysis source", () => {
 	beforeEach(() => {
 		vi.mocked(analyzeProjectFlow).mockReset();
 		vi.mocked(analyzeProjectFlow).mockResolvedValue(graph());
 	});
 
-	async function open(mode: FlowScreenMode, runAuthorized?: boolean, trusted = false) {
+	test.each(["quick", "codeboarding"] as const)("%s mode analyzes the session directory", async (mode) => {
 		let component: Component | undefined;
 		const ctx = {
 			cwd: "/project",
-			isProjectTrusted: () => trusted,
 			ui: {
 				custom: async (
 					factory: (tui: unknown, theme: unknown, keybindings: unknown, done: () => void) => Component,
@@ -391,24 +386,11 @@ describe("showProjectFlow analysis authorization", () => {
 				},
 			},
 		} as unknown as ExtensionContext;
-		await showProjectFlow(ctx, undefined, mode, runAuthorized === undefined ? undefined : { runAuthorized });
+		await showProjectFlow(ctx, mode);
 		await vi.waitFor(() => expect(analyzeProjectFlow).toHaveBeenCalledOnce());
 		(component as { close?(): void } | undefined)?.close?.();
-		return vi.mocked(analyzeProjectFlow).mock.calls[0];
-	}
-
-	test("the default screen opens saved results and cannot start CodeBoarding", async () => {
-		const [root, options] = await open("saved", undefined, true);
+		const [root, options] = vi.mocked(analyzeProjectFlow).mock.calls[0];
 		expect(root).toBe("/project");
-		expect(options).toMatchObject({ mode: "saved", allowRun: false, refresh: false, projectTrusted: true });
-	});
-
-	test.each(["static", "codeboarding"] as const)("%s runs only with an explicit grant", async (mode) => {
-		const [, denied] = await open(mode);
-		expect(denied).toMatchObject({ mode, allowRun: false, projectTrusted: false });
-		vi.mocked(analyzeProjectFlow).mockClear();
-		const [, granted] = await open(mode, true);
-		// An authorized run produces fresh output rather than silently reusing a saved one.
-		expect(granted).toMatchObject({ mode, allowRun: true, refresh: true });
+		expect(options).toMatchObject({ mode });
 	});
 });

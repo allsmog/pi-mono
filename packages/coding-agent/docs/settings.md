@@ -165,6 +165,12 @@ The built-in extensions are named `builtin:mcp`, `builtin:llama.cpp`, `builtin:d
 
 `--analysis-mode` ignores these settings: it loads only `builtin:threat-model`, even when `extensions` disables it, and exits with an error when combined with `--no-threat-model`. It also ignores project settings and all other resource settings for the run. See [Analysis mode](security.md#analysis-mode).
 
+## Threat model
+
+| Setting | Type | Default | Description |
+|---|---|---|---|
+| `threatModel.reviewer` | string (1 to 256 characters) | operating-system user name | Name recorded on `/threat-model` review decisions and confirmed edits. See [Reviewing records](threat-model.md#reviewing-records). |
+
 ## Updates, telemetry, and warnings
 
 | Setting | Type | Default | Description |

@@ -42,7 +42,6 @@ export const workspaceSourcePaths = {
 	tuiIndex: fileURLToPath(new URL("./packages/tui/src/index.ts", import.meta.url)),
 	schemaIndex: fileURLToPath(new URL("./packages/schema/src/index.ts", import.meta.url)),
 	schemaFormats: fileURLToPath(new URL("./packages/schema/src/formats/index.ts", import.meta.url)),
-	threatModelIndex: fileURLToPath(new URL("./packages/threat-model/src/index.ts", import.meta.url)),
 } as const;
 
 export default defineConfig({
@@ -96,7 +95,6 @@ export default defineConfig({
 			{ find: /^@earendil-works\/pi-tui$/, replacement: workspaceSourcePaths.tuiIndex },
 			{ find: /^@earendil-works\/pi-schema$/, replacement: workspaceSourcePaths.schemaIndex },
 			{ find: /^@earendil-works\/pi-schema\/formats$/, replacement: workspaceSourcePaths.schemaFormats },
-			{ find: /^@earendil-works\/pi-threat-model$/, replacement: workspaceSourcePaths.threatModelIndex },
 		],
 	},
 });

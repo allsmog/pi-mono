@@ -1,22 +1,22 @@
-import {
-	ControlStateSchema,
-	ModelRecordRefSchema,
-	queryWorkspace,
-	renderWorkspaceQueryResult,
-	type SanitizedToolResult,
-	sanitizeToolResult,
-	type ThreatModelWorkspace,
-	type ToolResultSanitizationOptions,
-	type UIFocus,
-	type WorkspaceEditProposal,
-	WorkspaceEditProposalSchema,
-	type WorkspaceQueryContext,
-	WorkspaceQueryRequestSchema,
-} from "@earendil-works/pi-threat-model";
 import { Text } from "@earendil-works/pi-tui";
 import { type Static, type TSchema, Type } from "typebox";
 import { Check } from "typebox/value";
 import type { AgentToolResult, ExtensionAPI, ExtensionContext, ToolDefinition } from "../../core/extensions/types.ts";
+import { ModelRecordRefSchema } from "../../threat-model/review.ts";
+import { ControlStateSchema } from "../../threat-model/risk.ts";
+import {
+	type SanitizedToolResult,
+	sanitizeToolResult,
+	type ToolResultSanitizationOptions,
+} from "../../threat-model/security/result-sanitizer.ts";
+import { type WorkspaceEditProposal, WorkspaceEditProposalSchema } from "../../threat-model/workspace/live-editor.ts";
+import {
+	queryWorkspace,
+	renderWorkspaceQueryResult,
+	type WorkspaceQueryContext,
+	WorkspaceQueryRequestSchema,
+} from "../../threat-model/workspace/query-engine.ts";
+import type { ThreatModelWorkspace, UIFocus } from "../../threat-model/workspace.ts";
 
 export type ChatReviewRef = { kind: "contest" | "decision"; id: string };
 
@@ -25,9 +25,9 @@ export function prepareThreatModelChat(
 	focus: UIFocus,
 	review?: ChatReviewRef,
 ): { anchor: string[]; draft: string } | undefined {
-	const { scopeId, stage, record, snapshotId } = focus;
+	const { scopeId, stage, record } = focus;
 	if (!record) return undefined;
-	const ids = [scopeId, record.id, ...(review ? [review.id] : []), ...(snapshotId === undefined ? [] : [snapshotId])];
+	const ids = [scopeId, record.id, ...(review ? [review.id] : [])];
 	for (const id of ids) {
 		// Reject unsafe or lossy identifiers rather than pointing to a different record after redaction.
 		if (!id.trim() || /[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/u.test(id)) return undefined;
@@ -39,12 +39,8 @@ export function prepareThreatModelChat(
 		`Stage: ${stage}`,
 		...(review ? [`Review: ${review.kind} ${review.id}`] : []),
 		`Record: ${record.kind} ${record.id}`,
-		snapshotId === undefined ? "Model: live" : `Snapshot ID: ${snapshotId} (read-only)`,
+		"Model: live",
 	];
-	const question =
-		snapshotId === undefined
-			? "What should I clarify about this model item?"
-			: "What should I check in this snapshot? Model queries use live data.";
 	return {
 		anchor: [
 			"Threat model · Chat draft (not sent)",
@@ -52,7 +48,7 @@ export function prepareThreatModelChat(
 			"Chat is limited to threat-model and read-only tools until you return with /threat-model.",
 			"Edit and send normally, or use /threat-model to return to Inspect.",
 		],
-		draft: `${question}\nThreat model coordinates (identifiers only):\n${coordinates.join("\n")}`,
+		draft: `What should I clarify about this model item?\nThreat model coordinates (identifiers only):\n${coordinates.join("\n")}`,
 	};
 }
 
@@ -69,6 +65,10 @@ export const THREAT_MODEL_CHAT_TOOL_NAMES = [
 
 type ChatToolName = (typeof THREAT_MODEL_CHAT_TOOL_NAMES)[number];
 
+/**
+ * What a model tool may ask for. Edit proposals cover record edits and contests only; decisions are human-only, so no
+ * model tool can accept, reject, or defer a record; people review through the inspector or `/threat-model review`.
+ */
 export type ChatToolAction =
 	| { kind: "edit"; proposal: WorkspaceEditProposal }
 	| { kind: "drill"; scopeId: string }

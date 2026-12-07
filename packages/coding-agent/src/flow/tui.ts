@@ -28,8 +28,8 @@ interface FlowScreenOptions {
 type FlowTab = "components" | "connections" | "actions";
 const TABS: FlowTab[] = ["components", "connections", "actions"];
 
-/** `saved` opens existing results or the quick scanner; `static` and `codeboarding` run CodeBoarding. */
-export type FlowScreenMode = "saved" | "codeboarding" | "static" | "quick";
+/** `codeboarding` shows the project's approved `.codeboarding/analysis.json`; `quick` runs the quick scanner. */
+export type FlowScreenMode = "codeboarding" | "quick";
 
 interface FlowViewOptions {
 	project: string;
@@ -39,22 +39,20 @@ interface FlowViewOptions {
 	getRows(): number;
 	requestRender(): void;
 	done(): void;
-	analyze(options: { signal: AbortSignal; onProgress(message: string): void; refresh: boolean }): Promise<FlowGraph>;
+	analyze(options: { signal: AbortSignal; onProgress(message: string): void }): Promise<FlowGraph>;
 	onDispose?(): void;
 }
 
 /**
- * Run the selected analyzer and explore its graph inside the native Pi terminal. CodeBoarding modes start
- * language servers, so callers must obtain project trust and user confirmation and pass `runAuthorized`.
+ * Run the selected analyzer and explore its graph inside the native Pi terminal. The `codeboarding` mode reads
+ * repository content, so callers must have the user's approval to load it.
  */
 export async function showProjectFlow(
 	ctx: ExtensionContext,
+	mode: FlowScreenMode,
 	signal?: AbortSignal,
-	mode: FlowScreenMode = "saved",
-	options: { runAuthorized?: boolean } = {},
 ): Promise<void> {
 	if (signal?.aborted) return;
-	const runs = mode === "static" || mode === "codeboarding";
 	await ctx.ui.custom<void>(
 		(tui, theme, keybindings, done) => {
 			const close = () => view.close();
@@ -66,15 +64,7 @@ export async function showProjectFlow(
 				getRows: () => tui.terminal.rows,
 				requestRender: () => tui.requestRender(),
 				done: () => done(undefined),
-				analyze: (analysis) =>
-					analyzeProjectFlow(ctx.cwd, {
-						...analysis,
-						mode,
-						// An authorized run always produces fresh output; saved results are what plain /flow shows.
-						refresh: analysis.refresh || runs,
-						allowRun: runs && options.runAuthorized === true,
-						projectTrusted: ctx.isProjectTrusted(),
-					}),
+				analyze: (analysis) => analyzeProjectFlow(ctx.cwd, { ...analysis, mode }),
 				onDispose: () => signal?.removeEventListener("abort", close),
 			});
 			signal?.addEventListener("abort", close, { once: true });
@@ -103,14 +93,12 @@ export class ProjectFlowView implements Component {
 
 	async load(): Promise<void> {
 		if (this.disposed || this.loading) return;
-		// A failed cached import needs regeneration instead of loading the same invalid artifact again.
-		const refresh = this.failed;
 		this.loading = true;
 		this.failed = false;
 		this.message = "Preparing project analysis…";
 		this.options.requestRender();
 		try {
-			const graph = await this.analyze(refresh);
+			const graph = await this.analyze();
 			if (this.disposed) return;
 			this.screen = new ProjectFlowScreen({
 				graph,
@@ -119,7 +107,7 @@ export class ProjectFlowView implements Component {
 				getRows: this.options.getRows,
 				requestRender: this.options.requestRender,
 				done: () => this.close(),
-				rescan: () => this.analyze(true),
+				rescan: () => this.analyze(),
 			});
 		} catch (error) {
 			if (this.disposed) return;
@@ -131,10 +119,9 @@ export class ProjectFlowView implements Component {
 		}
 	}
 
-	private analyze(refresh: boolean): Promise<FlowGraph> {
+	private analyze(): Promise<FlowGraph> {
 		return this.options.analyze({
 			signal: this.controller.signal,
-			refresh,
 			onProgress: (message) => {
 				if (this.disposed) return;
 				this.message = message;
@@ -171,9 +158,7 @@ export class ProjectFlowView implements Component {
 			theme.fg("borderMuted", "│") + fillLine(value, inside) + theme.fg("borderMuted", "│");
 		const body = [
 			row(` ${theme.fg("accent", theme.bold("π  PROJECT FLOW"))}`),
-			row(
-				` ${this.options.mode === "quick" ? "Quick source scan" : this.options.mode === "saved" ? "Saved analysis" : "CodeBoarding analysis"}`,
-			),
+			row(` ${this.options.mode === "quick" ? "Quick source scan" : "CodeBoarding analysis"}`),
 			row(` ${safe(this.options.project)}`),
 			row(""),
 			row(
@@ -303,7 +288,7 @@ export class ProjectFlowScreen implements Component {
 		const lines = [
 			theme.fg("borderMuted", `╭${"─".repeat(inside)}╮`),
 			row(
-				` ${theme.fg("accent", theme.bold("π  PROJECT FLOW"))}  ${theme.fg("muted", graph.analysis ? `CodeBoarding · ${graph.analysis.mode}` : "Quick source scan")}`,
+				` ${theme.fg("accent", theme.bold("π  PROJECT FLOW"))}  ${theme.fg("muted", graph.analysis ? "CodeBoarding analysis" : "Quick source scan")}`,
 			),
 			row(
 				` ${theme.bold(safe(graph.project.name))}  ${theme.fg("muted", `${safe(graph.project.gitBranch)} · ${graph.project.fileCount} files · ${graph.nodes.length} nodes · ${graph.edges.length} relationships`)}`,

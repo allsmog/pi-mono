@@ -46,6 +46,7 @@ export type {
 	Settings,
 	TerminalSettings,
 	ThinkingBudgetsSettings,
+	ThreatModelSettings,
 	TransportSetting,
 	TuiMode,
 	WarningSettings,

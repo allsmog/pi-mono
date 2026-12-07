@@ -1,40 +1,62 @@
 import { createHash, randomUUID } from "node:crypto";
-import { constants } from "node:fs";
-import { lstat, mkdir, open as openFile, readdir, realpath, writeFile } from "node:fs/promises";
-import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { lstat, mkdir, readdir, realpath, stat, writeFile } from "node:fs/promises";
+import { userInfo } from "node:os";
+import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { isDeepStrictEqual } from "node:util";
+import { getKeybindings } from "@earendil-works/pi-tui";
+import { getAgentDir, VERSION } from "../../config.ts";
 import {
-	adaptFlowGraph,
-	applyWorkspaceEdit,
-	captureWorkspaceSnapshot,
-	checkWorkspaceFreshness,
-	completedStagesForScope,
-	type EvidenceFreshness,
-	exportThreatModelHtml,
-	exportThreatModelMarkdown,
-	type FlowGraph,
-	getScopeContext,
-	legacyWorkspaceLockMessage,
-	listRecordedWorkspaceOverrides,
-	reconcileWorkspaceSurvey,
-	type StageId,
-	type StoredWorkspace,
+	type BeforeAgentStartEvent,
+	type ExtensionAPI,
+	type ExtensionContext,
+	isToolCallEventType,
+	type ToolCallEvent,
+	type ToolResultEvent,
+} from "../../core/extensions/types.ts";
+import { resolveReadPathAsync, resolveToCwd } from "../../core/tools/path-utils.ts";
+import { type GitMetadata, readGitMetadata } from "../../flow/git-metadata.ts";
+import { analyzeProjectFlow } from "../../flow/project-analysis.ts";
+import type { FlowGraph } from "../../flow/types.ts";
+import { exportThreatModelHtml } from "../../threat-model/exporters/html.ts";
+import { exportThreatModelMarkdown } from "../../threat-model/exporters/markdown.ts";
+import {
+	findReviewTargets,
+	type ReviewAction,
+	recordOwnerScopeId,
+	recordReviewAction,
+} from "../../threat-model/review.ts";
+import { summarizeContestReview } from "../../threat-model/risk/prioritizer.ts";
+import { adaptFlowGraph, hashFlowGraphSources } from "../../threat-model/scope/flow-adapter.ts";
+import { scanWorkspaceManifests } from "../../threat-model/scope/manifest-scanner.ts";
+import {
+	createSecretRedactor,
 	sanitizeToolResult,
-	scanWorkspaceManifests,
-	summarizeContestReview,
-	type ThreatModelWorkspace,
-	type WorkspaceEditProposal,
+	unwrapUntrustedPayload,
+} from "../../threat-model/security/result-sanitizer.ts";
+import { isWorkspaceSourceDirectory, isWorkspaceSourcePath } from "../../threat-model/security/tool-guard.ts";
+import {
+	completedStagesForScope,
+	recordedSurveyFingerprints,
+	recordStageCompletion,
+} from "../../threat-model/workspace/completions.ts";
+import { getScopeContext } from "../../threat-model/workspace/hierarchy.ts";
+import { applyWorkspaceEdit, type WorkspaceEditProposal } from "../../threat-model/workspace/live-editor.ts";
+import type { WorkspaceQueryContext } from "../../threat-model/workspace/query-engine.ts";
+import {
+	checkWorkspaceFreshness,
+	type EvidenceFreshness,
+	reconcileWorkspaceSurvey,
 	type WorkspaceFreshnessOptions,
 	type WorkspaceFreshnessReport,
-	type WorkspaceQueryContext,
+} from "../../threat-model/workspace/staleness.ts";
+import {
+	type StoredWorkspace,
 	WorkspaceStore,
 	withoutGraphExcerpts,
 	workspaceCapacityMessage,
-} from "@earendil-works/pi-threat-model";
-import { getKeybindings } from "@earendil-works/pi-tui";
-import { getAgentDir } from "../../config.ts";
-import type { ExtensionAPI, ExtensionContext } from "../../core/extensions/types.ts";
-import { analyzeProjectFlow } from "../../flow/project-analysis.ts";
+} from "../../threat-model/workspace/store.ts";
+import { listRecordedWorkspaceOverrides } from "../../threat-model/workspace/validation.ts";
+import type { StageId, ThreatModelWorkspace } from "../../threat-model/workspace.ts";
 import {
 	type ChatToolAction,
 	type ChatToolStatus,
@@ -43,12 +65,12 @@ import {
 	THREAT_MODEL_CHAT_TOOL_NAMES,
 } from "./chat-tools.ts";
 import { renderFocusGrounding, resolveThreatModelFocus } from "./compaction.ts";
+import { terminalUnsafeChars } from "./dfd-views.ts";
 import { type DraftPass, type GeneratedStage, pairedStages } from "./prompts.ts";
+import { StageFailure, type StageFailureCode } from "./stage-failure.ts";
 import {
 	draftThreatModelPass,
 	draftThreatModelStage,
-	StageFailure,
-	type StageFailureCode,
 	type StageProgressEvent,
 	supportsPairedDrafts,
 } from "./stage-tools.ts";
@@ -60,7 +82,7 @@ import {
 	type StageCardData,
 	type StageReceipt,
 } from "./stream-ui.ts";
-import { type InspectorResumeState, inspectThreatModel } from "./tui.ts";
+import { type InspectorResult, type InspectorResumeState, inspectThreatModel } from "./tui.ts";
 
 const stages: readonly GeneratedStage[] = ["S1", "S2", "S3", "S4", "S5", "S6"];
 const feature = "threat-model";
@@ -72,15 +94,10 @@ const probeExcludedDirs = new Set([".git", "node_modules", "dist", "target", "bu
 class GenerationCancelled extends Error {}
 class StageGenerationError extends Error {}
 
-/** HEAD metadata read from Git files. Pi never runs Git in the surveyed tree: its config can execute commands. */
-interface GitHead {
-	commit?: string;
-	branch: string;
-}
-
 interface RepoProbe {
 	digest: string;
-	git?: GitHead;
+	/** Read from Git's files; Pi never runs Git in the surveyed tree, whose config can execute commands. */
+	git?: GitMetadata;
 }
 
 interface SurveyContext {
@@ -90,7 +107,7 @@ interface SurveyContext {
 	fingerprints: NonNullable<WorkspaceFreshnessOptions["surveyFingerprints"]>;
 	report: WorkspaceFreshnessReport;
 	probe?: RepoProbe;
-	head?: GitHead;
+	head?: GitMetadata;
 }
 
 interface SessionWorkspace {
@@ -108,6 +125,8 @@ interface SessionWorkspace {
 		previousTools: string[];
 	};
 	repoProbe?: RepoProbe;
+	/** Whether the user let repository instruction files (AGENTS.md and the like) into handoff chat this session. */
+	projectInstructions?: "allowed" | "withheld";
 	freshness?: {
 		token: string;
 		evidence: EvidenceFreshness[];
@@ -254,13 +273,7 @@ export default function threatModelExtension(pi: ExtensionAPI): void {
 				return { consume: true };
 			});
 
-			if (
-				mode === "inspect" &&
-				loaded &&
-				loaded.workspace.surveyFingerprints !== undefined &&
-				owner.repoProbe &&
-				matchingFreshness(owner, loaded)
-			) {
+			if (mode === "inspect" && loaded && owner.repoProbe && matchingFreshness(owner, loaded)) {
 				const probe = await probeRepo(owner.root, loaded.workspace, signal);
 				signal.throwIfAborted();
 				if (sameRepoProbe(owner.repoProbe, probe)) return loaded;
@@ -270,7 +283,7 @@ export default function threatModelExtension(pi: ExtensionAPI): void {
 			let manifests: Awaited<ReturnType<typeof scanWorkspaceManifests>>;
 			let fingerprints: NonNullable<WorkspaceFreshnessOptions["surveyFingerprints"]>;
 			let report: WorkspaceFreshnessReport;
-			let head: GitHead | undefined;
+			let head: GitMetadata | undefined;
 			// Re-probe the surveyed paths after drafting to detect edits made while stages were running.
 			let surveyProbe: { workspace: ThreatModelWorkspace; probe?: RepoProbe };
 			const sharedSurvey =
@@ -290,43 +303,24 @@ export default function threatModelExtension(pi: ExtensionAPI): void {
 				const [graph, scannedManifests, gitHead] = await Promise.all([
 					analyzeProjectFlow(owner.root, { mode: "predigest", signal }),
 					scanWorkspaceManifests(owner.root, signal),
-					readGitHead(owner.root),
+					readGitMetadata(owner.root),
 				]);
 				signal.throwIfAborted();
 				manifests = scannedManifests;
 				head = gitHead;
-				const surveyed = loaded?.workspace ?? seedWorkspace(graph, manifests);
-				const update = await reconcileWorkspaceSurvey(surveyed, graph, manifests, signal);
+				// Hash the files that scanner evidence cites so a later edit marks that evidence stale.
+				const sourceHashes = await hashFlowGraphSources(owner.root, graph, signal);
+				const surveyed = loaded?.workspace ?? seedWorkspace(graph, manifests, sourceHashes);
+				const update = await reconcileWorkspaceSurvey(surveyed, graph, manifests, signal, { sourceHashes });
 				signal.throwIfAborted();
 				currentGraph = update.survey;
 				fingerprints = update.fingerprints;
-				const withLedger =
-					update.workspace.surveyFingerprints !== undefined
-						? update.workspace
-						: {
-								...update.workspace,
-								// Persist an empty ledger on changed legacy surveys before showing the inspector.
-								// Otherwise a later unchanged reopen would misclassify pending work as completed.
-								surveyFingerprints:
-									loaded && update.unchangedInventory
-										? [...fingerprints].flatMap(([id, values]) =>
-												(["S1", "S2"] as const).flatMap((stage) =>
-													completedStagesForScope(surveyed, id).has(stage)
-														? [{ scopeId: id, stage, fingerprint: values[stage] }]
-														: [],
-												),
-											)
-										: [],
-							};
-				const workspace = applyGitSurveyStamp(withLedger, head);
+				const workspace = applyGitSurveyStamp(update.workspace, head);
 				if (loaded) {
 					stored = workspace === loaded.workspace ? loaded : await saveCheckedWorkspace(owner, loaded, workspace);
 				} else {
 					signal.throwIfAborted();
-					stored = await owner.store.save(
-						captureWorkspaceSnapshot(workspace, workspace.rootScopeId, "S1", undefined, "seed"),
-						null,
-					);
+					stored = await owner.store.save(workspace, null);
 				}
 				signal.throwIfAborted();
 				report = await checkWorkspaceFreshness(stored.workspace, {
@@ -370,14 +364,9 @@ export default function threatModelExtension(pi: ExtensionAPI): void {
 			const changedSurveyStages = new Set<"S1" | "S2">();
 			if (mode === "regenerate") {
 				targets = report.regenerationTargets.filter((target) => target.scopeId === selected);
-				const { surveyFingerprints } = stored.workspace;
+				const recorded = recordedSurveyFingerprints(stored.workspace).get(selected);
 				for (const stage of ["S1", "S2"] as const) {
-					if (
-						surveyFingerprints?.find((receipt) => receipt.scopeId === selected && receipt.stage === stage)
-							?.fingerprint !== currentFingerprints[stage]
-					) {
-						changedSurveyStages.add(stage);
-					}
+					if (recorded?.[stage] !== currentFingerprints[stage]) changedSurveyStages.add(stage);
 				}
 				planned = stages.filter(
 					(stage) =>
@@ -438,6 +427,11 @@ export default function threatModelExtension(pi: ExtensionAPI): void {
 									break;
 								case "stage-complete":
 									filesRead = event.filesRead;
+									if (event.uncovered)
+										ctx.ui.notify(
+											`${label}: the model left ${event.uncovered} scoped rows without a draft; review or regenerate them.`,
+											"warning",
+										);
 									break;
 								case "stage-error":
 									draftError = event.reason;
@@ -454,7 +448,7 @@ export default function threatModelExtension(pi: ExtensionAPI): void {
 					const draft = pass
 						? await draftThreatModelPass({ ...options, pass, manifests }, ctx)
 						: {
-								first: await draftThreatModelStage(
+								...(await draftThreatModelStage(
 									{
 										...options,
 										stage,
@@ -470,22 +464,18 @@ export default function threatModelExtension(pi: ExtensionAPI): void {
 												],
 									},
 									ctx,
-								),
+								)),
 								second: undefined,
 							};
 					saving = true;
-					const capture = (workspace: ThreatModelWorkspace, completed: GeneratedStage) => {
-						const checkpoint = captureWorkspaceSnapshot(workspace, selected, completed);
-						if (completed === "S1" || completed === "S2") {
-							checkpoint.surveyFingerprints = [
-								...(checkpoint.surveyFingerprints ?? []).filter(
-									({ scopeId: id, stage: recorded }) => id !== selected || recorded !== completed,
-								),
-								{ scopeId: selected, stage: completed, fingerprint: currentFingerprints[completed] },
-							];
-						}
-						return checkpoint;
-					};
+					const capture = (workspace: ThreatModelWorkspace, completed: GeneratedStage) =>
+						recordStageCompletion(workspace, {
+							scopeId: selected,
+							stage: completed,
+							...((completed === "S1" || completed === "S2") && { inputsHash: currentFingerprints[completed] }),
+							models: draft.models,
+							piVersion: VERSION,
+						});
 					let checkpoint = capture(draft.first, stage);
 					if (second && draft.second) {
 						// Preserve each stage's exact records without exposing an intermediate CAS or receipt.
@@ -496,6 +486,13 @@ export default function threatModelExtension(pi: ExtensionAPI): void {
 				} catch (error) {
 					saveConflict = saving && isConflict(error);
 					signal.throwIfAborted();
+					// A round-limited stage keeps its validated drafts without completing, so Resume continues from them.
+					if (!saving && error instanceof StageFailure && error.partial) {
+						const records = error.partial.records;
+						stored = await saveCheckedWorkspace(owner, stored, { ...stored.workspace, records }).catch(
+							() => stored,
+						);
+					}
 					const reason = saving
 						? saveFailureCode(error)
 						: error instanceof StageFailure
@@ -517,7 +514,10 @@ export default function threatModelExtension(pi: ExtensionAPI): void {
 			signal.throwIfAborted();
 			if (planned.length || initial.includes("S7")) {
 				try {
-					const ready = applyGitSurveyStamp(captureWorkspaceSnapshot(stored.workspace, selected, "S7"), head);
+					const ready = applyGitSurveyStamp(
+						recordStageCompletion(stored.workspace, { scopeId: selected, stage: "S7", piVersion: VERSION }),
+						head,
+					);
 					signal.throwIfAborted();
 					stored = await saveCheckedWorkspace(owner, stored, ready);
 				} catch (error) {
@@ -552,14 +552,14 @@ export default function threatModelExtension(pi: ExtensionAPI): void {
 		stored: StoredWorkspace,
 		proposal: WorkspaceEditProposal,
 		ctx: ExtensionContext,
-		options: { signal?: AbortSignal; isCurrent: () => boolean },
+		options: { actor: string; signal?: AbortSignal; isCurrent: () => boolean },
 	): Promise<ChatToolStatus> => {
-		const { signal, isCurrent } = options;
+		const { actor, signal, isCurrent } = options;
 		let declined = false;
 		let unshowable = false;
 		try {
 			const next = await applyWorkspaceEdit(stored.workspace, proposal, {
-				actor: "Pi reviewer",
+				actor,
 				authorize: async (candidate) => {
 					if (signal?.aborted || active !== owner || !isActive(ctx) || !isCurrent()) {
 						declined = true;
@@ -626,7 +626,13 @@ export default function threatModelExtension(pi: ExtensionAPI): void {
 			const stored = await owner.store.load();
 			if (!stored || active !== owner || !isActive(ctx) || chatRun !== run || signal?.aborted) return "unavailable";
 			if (action.kind === "edit") {
-				return previewEdit(owner, stored, action.proposal, ctx, { signal, isCurrent: () => chatRun === run });
+				// A contest the model words stays attributed to the model; an edit is recorded under the person who approves it.
+				const actor = action.proposal.kind === "contest" ? modelActor : reviewerName(pi);
+				return previewEdit(owner, stored, action.proposal, ctx, {
+					actor,
+					signal,
+					isCurrent: () => chatRun === run,
+				});
 			}
 			const liveFocusScopeId = resolveLiveScopeId(stored.workspace);
 			const scopeId = action.scopeId ?? liveFocusScopeId;
@@ -659,7 +665,7 @@ export default function threatModelExtension(pi: ExtensionAPI): void {
 		format: "md" | "html",
 		ctx: ExtensionContext,
 	): Promise<void> => {
-		const path = await writeModelExport(owner, stored.workspace, format);
+		const path = await writeModelExport(owner, stored, format);
 		if (active === owner && isActive(ctx)) ctx.ui.notify(`Threat model exported to ${path}`, "info");
 	};
 
@@ -679,7 +685,10 @@ export default function threatModelExtension(pi: ExtensionAPI): void {
 			(verb !== "drill" && verb !== "export" && argument) ||
 			(verb === "export" && argument && !["md", "html"].includes(argument))
 		) {
-			ctx.ui.notify("Usage: /threat-model [drill [scope-id] | regen | export [md|html]]", "warning");
+			ctx.ui.notify(
+				"Usage: /threat-model [drill [scope-id] | regen | export [md|html] | review <record-id> <action> [note] | resolve <contest-id> uphold|dismiss <note>]",
+				"warning",
+			);
 			return;
 		}
 		const run = Symbol();
@@ -731,21 +740,18 @@ export default function threatModelExtension(pi: ExtensionAPI): void {
 				if (!stillRunning(owner)) return;
 			}
 			if (verb === "" && !resume) {
-				const focus = resolveThreatModelFocus(stored.workspace);
-				if (focus.snapshotId === undefined) {
-					const scopeId = resolveLiveScopeId(stored.workspace);
-					if (nextStages(stored.workspace, scopeId).length && ctx.model) {
-						const choice = await ctx.ui.select(
-							"This scope has unfinished draft stages.",
-							["Inspect the saved draft", "Resume generation"],
-							{ signal },
-						);
+				const scopeId = resolveLiveScopeId(stored.workspace);
+				if (nextStages(stored.workspace, scopeId).length && ctx.model) {
+					const choice = await ctx.ui.select(
+						"This scope has unfinished draft stages.",
+						["Inspect the saved draft", "Resume generation"],
+						{ signal },
+					);
+					if (!stillRunning(owner)) return;
+					if (choice === "Resume generation") {
+						stored = await runGeneration(owner, stored, scopeId, "resume", ctx, signal, commandSurvey);
 						if (!stillRunning(owner)) return;
-						if (choice === "Resume generation") {
-							stored = await runGeneration(owner, stored, scopeId, "resume", ctx, signal, commandSurvey);
-							if (!stillRunning(owner)) return;
-						} else if (!choice) return;
-					}
+					} else if (!choice) return;
 				}
 			}
 			if (verb === "export") {
@@ -843,10 +849,6 @@ export default function threatModelExtension(pi: ExtensionAPI): void {
 				}
 				showFocus(ctx, owner, stored);
 				if (!result.action) return;
-				if (result.focus.snapshotId !== undefined && result.action.kind !== "drill") {
-					notice = "Snapshots are read-only.";
-					continue;
-				}
 				if (result.action.kind === "contest") {
 					resume = result.action.state;
 					const concern = (
@@ -859,7 +861,7 @@ export default function threatModelExtension(pi: ExtensionAPI): void {
 							stored,
 							{ kind: "contest", scopeId: result.focus.scopeId, target: result.action.target, concern },
 							ctx,
-							{ signal, isCurrent: () => commandRun === run },
+							{ actor: reviewerName(pi), signal, isCurrent: () => commandRun === run },
 						);
 						if (!stillRunning(owner)) return;
 						if (status === "conflict") throw new Error("Workspace changed since it was loaded.");
@@ -868,6 +870,17 @@ export default function threatModelExtension(pi: ExtensionAPI): void {
 						if (!stillRunning(owner)) return;
 						showFocus(ctx, owner, stored);
 					}
+				} else if (result.action.kind === "review" || result.action.kind === "resolve") {
+					resume = result.action.state;
+					const action = await promptReview(result.action, result.focus.scopeId, ctx, signal);
+					if (!stillRunning(owner) || !action) continue;
+					const saved = await saveReview(owner, stored, action);
+					if (!stillRunning(owner)) return;
+					if (saved.kind === "saved") {
+						stored = saved.stored;
+						showFocus(ctx, owner, stored);
+					}
+					notice = saved.message;
 				} else {
 					if (result.action.kind === "regenerate") resume = result.action.state;
 					const scopeId =
@@ -892,9 +905,86 @@ export default function threatModelExtension(pi: ExtensionAPI): void {
 		type: "boolean",
 		default: false,
 	});
+	/** Ask the person for the note a review action records; undefined when they cancel. */
+	const promptReview = async (
+		action: Extract<InspectorResult["action"], { kind: "review" | "resolve" }>,
+		scopeId: string,
+		ctx: ExtensionContext,
+		signal: AbortSignal,
+	): Promise<ReviewAction | undefined> => {
+		if (action.kind === "resolve") {
+			const choice = await ctx.ui.select("Resolve this contest", Object.keys(resolutionChoices), { signal });
+			if (!choice) return undefined;
+			const resolution = resolutionChoices[choice];
+			const why = `Why is this contest ${resolution === "uphold" ? "upheld" : "dismissed"}?`;
+			const note = await ctx.ui.input(why, undefined, { signal });
+			return note === undefined ? undefined : { kind: "resolve", contestId: action.contestId, resolution, note };
+		}
+		const { review, target } = action;
+		const note = await ctx.ui.input(reviewPrompts[review], undefined, { signal });
+		return note === undefined ? undefined : { kind: review, scopeId, target, note };
+	};
+
+	/** Append one human review under the local reviewer's name; a refused action changes nothing. */
+	const saveReview = async (
+		owner: SessionWorkspace,
+		stored: StoredWorkspace,
+		action: ReviewAction,
+	): Promise<{ kind: "saved"; stored: StoredWorkspace; message: string } | { kind: "refused"; message: string }> => {
+		const reviewer = reviewerName(pi);
+		let next: ThreatModelWorkspace;
+		try {
+			next = recordReviewAction(stored.workspace, action, { name: reviewer });
+		} catch (error) {
+			// recordReviewAction throws fixed messages (missing note, unknown target, resolved contest), never record text.
+			return { kind: "refused", message: error instanceof Error ? error.message : "The review was not recorded." };
+		}
+		const saved = await saveCheckedWorkspace(owner, stored, next);
+		return { kind: "saved", stored: saved, message: `${reviewedLabels[action.kind]} by ${terminalText(reviewer)}.` };
+	};
+
+	/** `/threat-model review|resolve` records a human review without the inspector, so it also works outside the TUI. */
+	const reviewCommand = async (args: string, ctx: ExtensionContext): Promise<void> => {
+		const command = parseReviewCommand(args);
+		if (!command) {
+			ctx.ui.notify(reviewUsage, "warning");
+			return;
+		}
+		if (commandRun || currentOperation || pending || !ctx.isIdle()) {
+			ctx.ui.notify("Wait for the active Pi operation before reviewing the threat model.", "warning");
+			return;
+		}
+		const run = Symbol();
+		commandRun = run;
+		try {
+			const owner = await activate(ctx);
+			const current = () => commandRun === run && owner !== undefined && active === owner && isActive(ctx);
+			if (!owner || !current()) return;
+			const stored = await owner.store.load();
+			if (!current()) return;
+			if (!stored) {
+				ctx.ui.notify("Create a threat model before reviewing it.", "warning");
+				return;
+			}
+			const action = commandReviewAction(stored.workspace, command);
+			if (action.kind === "unresolved") {
+				ctx.ui.notify(`Threat model: ${action.message}`, "warning");
+				return;
+			}
+			const saved = await saveReview(owner, stored, action);
+			if (!current()) return;
+			if (saved.kind === "saved") showFocus(ctx, owner, saved.stored);
+			ctx.ui.notify(`Threat model: ${saved.message}`, saved.kind === "saved" ? "info" : "warning");
+		} catch (error) {
+			if (commandRun === run) showError(ctx, error);
+		} finally {
+			if (commandRun === run) commandRun = undefined;
+		}
+	};
+
 	pi.registerCommand(feature, {
-		description: "Inspect defensive architecture, drill into a scope, regenerate stale drafts, or export",
-		handler: open,
+		description: "Inspect defensive architecture, drill into a scope, regenerate, export, or record a review",
+		handler: (args, ctx) => (/^\s*(review|resolve)(\s|$)/u.test(args) ? reviewCommand(args, ctx) : open(args, ctx)),
 	});
 	registerThreatModelStageRenderer(pi);
 	pi.on("session_start", async (event, ctx) => {
@@ -908,6 +998,22 @@ export default function threatModelExtension(pi: ExtensionAPI): void {
 	pi.on("agent_settled", () => {
 		pending = undefined;
 		chatRun = undefined;
+	});
+	// Handoff chat keeps read-only built-ins, which otherwise accept absolute and `~` paths. Repository text can steer
+	// the model, so those calls stay inside the project, off secret-looking paths, and their output is redacted.
+	const containedCalls = new Map<string, ContainedCall>();
+	pi.on("tool_call", async (event, ctx) => {
+		const owner = active;
+		if (!owner?.handoff || !isActive(ctx) || !readOnlyBuiltinTools.has(event.toolName)) return;
+		const contained = await containReadOnlyCall(owner.root, event, ctx.cwd);
+		if (contained.kind === "blocked") return { block: true, reason: contained.reason };
+		containedCalls.set(event.toolCallId, contained);
+	});
+	pi.on("tool_result", (event) => {
+		const contained = containedCalls.get(event.toolCallId);
+		if (!contained) return;
+		containedCalls.delete(event.toolCallId);
+		return { content: redactContainedResult(event, contained) };
 	});
 	pi.on("agent_before_settle", async (event, ctx) => {
 		const request = pending;
@@ -966,6 +1072,10 @@ export default function threatModelExtension(pi: ExtensionAPI): void {
 		pending = undefined;
 		if (!active || !isActive(ctx)) return;
 		const owner = active;
+		if (owner.handoff) {
+			await gateProjectInstructions(owner, event, ctx);
+			if (active !== owner || !isActive(ctx)) return;
+		}
 		if (owner.handoff && !owner.handoff.groundingSkipped) {
 			// Keep the return position, but only the submitted draft supplies its coordinates on Turn 1.
 			owner.handoff.groundingSkipped = true;
@@ -977,10 +1087,88 @@ export default function threatModelExtension(pi: ExtensionAPI): void {
 		if (!currentOperation) showFocus(ctx, owner, saved);
 		if (saved) {
 			const focus = resolveThreatModelFocus(saved.workspace);
-			const stages = focus.snapshotId ? [] : focusedPendingStages(owner, saved, focus.scopeId);
+			const stages = focusedPendingStages(owner, saved, focus.scopeId);
 			return { systemPrompt: `${event.systemPrompt}\n\n${renderFocusGrounding(saved.workspace, stages)}` };
 		}
 	});
+}
+
+const modelActor = "Pi (model)";
+
+/**
+ * The person reviewing: the `threatModel.reviewer` setting, else the local OS account name. Never a name a model
+ * supplies.
+ */
+function reviewerName(pi: ExtensionAPI): string {
+	// Settings files are not validated on load; an out-of-range value falls back to the OS account name.
+	const configured = pi.getSettings().threatModel?.reviewer;
+	const name = typeof configured === "string" ? configured.trim() : "";
+	if (name && name.length <= 256) return name;
+	try {
+		const { username } = userInfo();
+		if (username.trim()) return username;
+	} catch {
+		// userInfo() throws when the account has no passwd entry, as in some containers.
+	}
+	return "local user";
+}
+
+type RecordReview = Exclude<ReviewAction["kind"], "resolve">;
+
+const reviewPrompts: Record<RecordReview, string> = {
+	accept: "Accept this record. Optional note (Enter to skip)",
+	defer: "Defer this record. Optional reason (Enter to skip)",
+	reject: "Reject this record. Reason (required)",
+	revise: "Request a revision. What should change? (required)",
+};
+const resolutionChoices: Record<string, "uphold" | "dismiss"> = {
+	"Dismiss: the record stands as drafted": "dismiss",
+	"Uphold: the record needs a revision": "uphold",
+};
+const reviewedLabels: Record<ReviewAction["kind"], string> = {
+	accept: "Accepted",
+	reject: "Rejected",
+	defer: "Deferred",
+	revise: "Revision requested",
+	resolve: "Contest resolved",
+};
+const reviewUsage =
+	"Usage: /threat-model review <record-id> accept|reject|defer|revise [note] or /threat-model resolve <contest-id> uphold|dismiss <note>";
+
+type ReviewCommand =
+	| { kind: "review"; reference: string; review: RecordReview; note: string }
+	| { kind: "resolve"; contestId: string; resolution: "uphold" | "dismiss"; note: string };
+
+// Command text is user input: words outside the decided actions are a usage error.
+function parseReviewCommand(args: string): ReviewCommand | undefined {
+	const match = /^(review|resolve)\s+(\S+)\s+(\S+)(?:\s+([\s\S]*))?$/u.exec(args.trim());
+	if (!match) return undefined;
+	const [, verb, id, choice, note = ""] = match;
+	if (verb === "resolve") {
+		return choice === "uphold" || choice === "dismiss"
+			? { kind: "resolve", contestId: id, resolution: choice, note }
+			: undefined;
+	}
+	return choice === "accept" || choice === "reject" || choice === "defer" || choice === "revise"
+		? { kind: "review", reference: id, review: choice, note }
+		: undefined;
+}
+
+function commandReviewAction(
+	workspace: ThreatModelWorkspace,
+	command: ReviewCommand,
+): ReviewAction | { kind: "unresolved"; message: string } {
+	if (command.kind === "resolve") return command;
+	const targets = findReviewTargets(workspace.records, command.reference);
+	if (targets.length !== 1) {
+		const message = targets.length
+			? "Several records have this ID. Use <kind>:<id>, for example scenario:<id>."
+			: "No record has this ID.";
+		return { kind: "unresolved", message };
+	}
+	const [target] = targets;
+	const scopeId = recordOwnerScopeId(workspace.records, target, resolveLiveScopeId(workspace));
+	return { kind: command.review, scopeId, target, note: command.note };
 }
 
 async function privateWorkspaceDirectory(root: string): Promise<string> {
@@ -1026,11 +1214,123 @@ function inside(root: string, path: string): boolean {
 	return location !== ".." && !location.startsWith(`..${sep}`) && !isAbsolute(location);
 }
 
+/** A handoff read-only call that passed containment. A directory grep names matches relative to `directory`. */
+interface ContainedCall {
+	kind: "allowed";
+	tool: string;
+	directory?: string;
+}
+
+const unavailablePath = "Threat-model chat reads only existing paths inside the project, never Pi's own files.";
+const secretPath =
+	"Threat-model chat does not read secret-looking paths such as .env files, keys, or credential stores.";
+
+/**
+ * Resolve a read-only built-in's path as the tool would (`~`, absolute, relative), realpath it so `..` and symlinks
+ * cannot leave the project, check it with the threat-model source-path guard, then pin the call to that canonical path.
+ */
+async function containReadOnlyCall(
+	root: string,
+	event: ToolCallEvent,
+	cwd: string,
+): Promise<ContainedCall | { kind: "blocked"; reason: string }> {
+	const input = isToolCallEventType("read", event)
+		? event.input
+		: isToolCallEventType("grep", event) || isToolCallEventType("find", event) || isToolCallEventType("ls", event)
+			? event.input
+			: undefined;
+	if (!input) return { kind: "blocked", reason: unavailablePath };
+	const requested = input.path ?? ".";
+	const resolved =
+		event.toolName === "read" ? await resolveReadPathAsync(requested, cwd) : resolveToCwd(requested, cwd);
+	let canonical: string;
+	let directory: boolean;
+	try {
+		canonical = await realpath(resolved);
+		directory = (await stat(canonical)).isDirectory();
+	} catch {
+		return { kind: "blocked", reason: unavailablePath };
+	}
+	const agentDir = await realpath(getAgentDir()).catch(() => resolve(getAgentDir()));
+	if (!inside(root, canonical) || inside(agentDir, canonical)) return { kind: "blocked", reason: unavailablePath };
+	// Check the name the model asked for as well as the target, so a link cannot rename a secret either way.
+	for (const [base, path] of [
+		[root, canonical],
+		[resolve(cwd), resolved],
+	]) {
+		if (!inside(base, path)) continue;
+		const location = relative(base, path).split(sep).join("/");
+		if (location && !(directory ? isWorkspaceSourceDirectory(location) : isWorkspaceSourcePath(location))) {
+			return { kind: "blocked", reason: secretPath };
+		}
+	}
+	input.path = canonical;
+	return {
+		kind: "allowed",
+		tool: event.toolName,
+		directory: directory ? relative(root, canonical).split(sep).join("/") : undefined,
+	};
+}
+
+const redactSecrets = createSecretRedactor();
+const grepLinePath = /^(.+?)(?::\d+: |-\d+- )/;
+
+/** Redact secrets in a contained call's text output; a directory grep also drops lines from secret-looking files. */
+function redactContainedResult(event: ToolResultEvent, contained: ContainedCall): ToolResultEvent["content"] {
+	return event.content.map((part) => {
+		if (part.type !== "text") return part;
+		const { directory } = contained;
+		const text =
+			contained.tool === "grep" && directory !== undefined
+				? part.text
+						.split("\n")
+						.filter((line) => {
+							const path = grepLinePath.exec(line)?.[1];
+							return path === undefined || isWorkspaceSourcePath(directory ? `${directory}/${path}` : path);
+						})
+						.join("\n")
+				: part.text;
+		return { ...part, text: redactSecrets(text) ?? "[Output omitted: too large to check for secrets.]" };
+	});
+}
+
+/**
+ * Context files such as AGENTS.md load whatever the project trust, and the repository supplies them. Handoff chat keeps
+ * them only after the user confirms for this project in this session; without a UI they are withheld. Analysis mode
+ * loads no context files, so it never asks.
+ */
+async function gateProjectInstructions(
+	owner: SessionWorkspace,
+	event: BeforeAgentStartEvent,
+	ctx: ExtensionContext,
+): Promise<void> {
+	const agentDir = resolve(getAgentDir());
+	const { contextFiles } = event.systemPromptOptions;
+	const projectFiles = contextFiles.filter(({ path }) => !inside(agentDir, resolve(path)));
+	if (!projectFiles.length || owner.projectInstructions === "allowed") return;
+	if (owner.projectInstructions === undefined && ctx.hasUI) {
+		const allowed = await ctx.ui.confirm(
+			"Use this project's instruction files in threat-model chat?",
+			[
+				"These files come from the repository and can steer the model:",
+				...projectFiles.map(({ path }) => `  ${terminalText(path)}`),
+				"Decline to leave them out of threat-model chat for this session.",
+			].join("\n"),
+		);
+		owner.projectInstructions = allowed ? "allowed" : "withheld";
+		if (allowed) return;
+	}
+	event.systemPromptOptions.contextFiles = contextFiles.filter((file) => !projectFiles.includes(file));
+}
+
 function seedWorkspace(
 	graph: FlowGraph,
 	manifests: Awaited<ReturnType<typeof scanWorkspaceManifests>>,
+	sourceHashes: ReadonlyMap<string, string>,
 ): ThreatModelWorkspace {
-	const { rootScopeId, scopes, trustZones, dataFlows, evidence, warnings } = adaptFlowGraph(graph, manifests);
+	const { rootScopeId, scopes, trustZones, dataFlows, evidence, warnings } = adaptFlowGraph(graph, manifests, {
+		sourceHashes,
+	});
 	return {
 		version: 1,
 		flowGraph: {
@@ -1042,7 +1342,7 @@ function seedWorkspace(
 		},
 		rootScopeId,
 		focus: { scopeId: rootScopeId, stage: "S1" },
-		snapshots: [],
+		completions: [],
 		records: {
 			scopes,
 			trustZones,
@@ -1066,22 +1366,30 @@ function nextStages(workspace: ThreatModelWorkspace, scopeId: string): StageId[]
 
 async function writeModelExport(
 	owner: SessionWorkspace,
-	workspace: ThreatModelWorkspace,
+	stored: StoredWorkspace,
 	format: "md" | "html",
 ): Promise<string> {
 	await assertPrivateDirectory(owner.root, owner.directory);
 	const path = join(owner.directory, `${owner.key}-${randomUUID()}.${format}`);
-	const { snapshotId } = resolveThreatModelFocus(workspace);
+	const { workspace } = stored;
+	// Reuse the last survey's check while the tree is unchanged; otherwise (`/threat-model export` after edits, or
+	// without a survey this session) compare cited sources with their recorded hashes now.
+	const checked = matchingFreshness(owner, stored);
+	const unchanged =
+		checked && owner.repoProbe && sameRepoProbe(owner.repoProbe, await probeRepo(owner.root, workspace));
+	const evidenceFreshness = unchanged
+		? checked.evidence
+		: (await checkWorkspaceFreshness(workspace, { root: owner.root })).evidence;
 	const output =
 		format === "html"
-			? exportThreatModelHtml(workspace, { snapshotId })
-			: exportThreatModelMarkdown(workspace, { snapshotId });
+			? exportThreatModelHtml(workspace, { evidenceFreshness })
+			: exportThreatModelMarkdown(workspace, { evidenceFreshness });
 	await writeFile(path, output, { flag: "wx", mode: 0o600 });
 	return terminalText(path);
 }
 
 function terminalText(value: string): string {
-	return value.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, " ");
+	return value.replace(terminalUnsafeChars, " ");
 }
 
 type EditPreviewField = readonly [label: string, value: readonly string[] | string];
@@ -1091,11 +1399,10 @@ function editPreviewFields(proposal: WorkspaceEditProposal): EditPreviewField[] 
 		["Change", proposal.kind],
 		["Scope", proposal.scopeId],
 	];
-	if (proposal.kind === "contest" || proposal.kind === "decision") {
+	if (proposal.kind === "contest") {
 		fields.push(["Target", proposal.target.id], ["Target kind", proposal.target.kind]);
-		if (proposal.kind === "decision") fields.push(["Contest ID", proposal.contestId], ["Outcome", proposal.outcome]);
 		if (proposal.evidenceIds !== undefined) fields.push(["Evidence IDs", proposal.evidenceIds]);
-		fields.push(["Reason", proposal.kind === "contest" ? proposal.concern : proposal.rationale]);
+		fields.push(["Reason", proposal.concern]);
 		return fields;
 	}
 	fields.push(["Target", proposal.id]);
@@ -1132,8 +1439,8 @@ function editPreviewFields(proposal: WorkspaceEditProposal): EditPreviewField[] 
 }
 
 function exactSanitizedText(raw: string, maxBytes: number): string | undefined {
-	const { text, nonce, truncated } = sanitizeToolResult(raw, { maxBytes });
-	return !truncated && text === `[UNTRUSTED DATA ${nonce}]\n${raw}\n[END UNTRUSTED DATA ${nonce}]` ? text : undefined;
+	const sanitized = sanitizeToolResult(raw, { maxBytes });
+	return !sanitized.truncated && unwrapUntrustedPayload(sanitized) === raw ? sanitized.text : undefined;
 }
 
 function approvalPreview(question: string, fields: EditPreviewField[]): string | undefined {
@@ -1168,16 +1475,18 @@ function resolveLiveScopeId(workspace: ThreatModelWorkspace): string {
 	return workspace.records.scopes.some(({ id }) => id === focused) ? focused : workspace.rootScopeId;
 }
 
-function withCurrentRevision(graph: FlowGraph, head: GitHead | undefined): FlowGraph {
-	return head?.commit === undefined ? graph : { ...graph, project: { ...graph.project, gitCommit: head.commit } };
+function withCurrentRevision(graph: FlowGraph, head: GitMetadata | undefined): FlowGraph {
+	return head?.gitCommit === undefined
+		? graph
+		: { ...graph, project: { ...graph.project, gitCommit: head.gitCommit } };
 }
 
-function applyGitSurveyStamp(workspace: ThreatModelWorkspace, head: GitHead | undefined): ThreatModelWorkspace {
+function applyGitSurveyStamp(workspace: ThreatModelWorkspace, head: GitMetadata | undefined): ThreatModelWorkspace {
 	if (!head) return workspace;
 	const { gitCommit, ...project } = workspace.flowGraph.project;
 	// Git files alone cannot rule out uncommitted changes, so a survey never certifies a commit.
-	if (gitCommit === undefined && project.gitBranch === head.branch) return workspace;
-	return { ...workspace, flowGraph: { ...workspace.flowGraph, project: { ...project, gitBranch: head.branch } } };
+	if (gitCommit === undefined && project.gitBranch === head.gitBranch) return workspace;
+	return { ...workspace, flowGraph: { ...workspace.flowGraph, project: { ...project, gitBranch: head.gitBranch } } };
 }
 
 function sameRepoProbe(a: RepoProbe | undefined, b: RepoProbe | undefined): boolean {
@@ -1185,8 +1494,8 @@ function sameRepoProbe(a: RepoProbe | undefined, b: RepoProbe | undefined): bool
 		a !== undefined &&
 		b !== undefined &&
 		a.digest === b.digest &&
-		a.git?.commit === b.git?.commit &&
-		a.git?.branch === b.git?.branch
+		a.git?.gitCommit === b.git?.gitCommit &&
+		a.git?.gitBranch === b.git?.gitBranch
 	);
 }
 
@@ -1195,105 +1504,7 @@ async function probeRepo(
 	workspace: ThreatModelWorkspace,
 	signal?: AbortSignal,
 ): Promise<RepoProbe | undefined> {
-	return probeFilesystem(root, workspace, await readGitHead(root), signal);
-}
-
-const gitObjectId = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
-const maxGitMetadataBytes = 64 * 1024;
-const maxPackedRefsBytes = 16 * 1024 * 1024;
-
-/** Read HEAD from Git's files without running Git, which would honor repository config such as core.fsmonitor. */
-async function readGitHead(root: string): Promise<GitHead | undefined> {
-	const gitDir = await findGitDir(root);
-	if (!gitDir) return undefined;
-	const common = (await readGitFile(join(gitDir, "commondir"), maxGitMetadataBytes))?.trim();
-	const commonDir = common ? resolve(gitDir, common) : gitDir;
-	const head = (await readGitFile(join(gitDir, "HEAD"), maxGitMetadataBytes))?.trim();
-	if (!head) return undefined;
-	if (gitObjectId.test(head)) return { commit: head, branch: "Detached HEAD" };
-	if (!head.startsWith("ref: ")) return undefined;
-	const ref = head.slice("ref: ".length).trim();
-	if (!validGitRefName(ref)) return undefined;
-	const commit = await resolveGitRef(gitDir, commonDir, ref);
-	return { commit, branch: (ref.startsWith("refs/heads/") ? ref.slice("refs/heads/".length) : ref).slice(0, 160) };
-}
-
-async function findGitDir(root: string): Promise<string | undefined> {
-	let current = root;
-	for (let depth = 0; depth < 64; depth++) {
-		const dotGit = join(current, ".git");
-		const entry = await lstat(dotGit).catch(() => undefined);
-		if (entry?.isDirectory()) return dotGit;
-		if (entry?.isFile()) {
-			// Linked worktrees and submodules use a `.git` file that names the real Git directory.
-			const pointer = (await readGitFile(dotGit, maxGitMetadataBytes))?.trim();
-			return pointer?.startsWith("gitdir: ") ? resolve(current, pointer.slice("gitdir: ".length).trim()) : undefined;
-		}
-		if (entry) return undefined;
-		const parent = dirname(current);
-		if (parent === current) return undefined;
-		current = parent;
-	}
-	return undefined;
-}
-
-function validGitRefName(ref: string): boolean {
-	return (
-		ref.length <= 1024 &&
-		ref.startsWith("refs/") &&
-		!/[\p{Cc}\\]/u.test(ref) &&
-		ref.split("/").every((part) => part.length > 0 && !part.startsWith("."))
-	);
-}
-
-async function resolveGitRef(gitDir: string, commonDir: string, initial: string): Promise<string | undefined> {
-	let ref = initial;
-	for (let depth = 0; depth < 5; depth++) {
-		// Per-worktree refs live in the worktree's Git directory; shared refs live in the common directory.
-		const loose =
-			(await readGitFile(join(gitDir, ref), maxGitMetadataBytes)) ??
-			(commonDir === gitDir ? undefined : await readGitFile(join(commonDir, ref), maxGitMetadataBytes));
-		if (loose === undefined) {
-			const packed = await readGitFile(join(commonDir, "packed-refs"), maxPackedRefsBytes);
-			for (const line of packed?.split("\n") ?? []) {
-				if (!line || line.startsWith("#") || line.startsWith("^")) continue;
-				const space = line.indexOf(" ");
-				if (space > 0 && line.slice(space + 1).trimEnd() === ref) {
-					const oid = line.slice(0, space);
-					return gitObjectId.test(oid) ? oid : undefined;
-				}
-			}
-			return undefined;
-		}
-		const value = loose.trim();
-		if (gitObjectId.test(value)) return value;
-		if (!value.startsWith("ref: ")) return undefined;
-		ref = value.slice("ref: ".length).trim();
-		if (!validGitRefName(ref)) return undefined;
-	}
-	return undefined;
-}
-
-/** Read a bounded regular file without following a final symlink or blocking on a FIFO. */
-async function readGitFile(path: string, maxBytes: number): Promise<string | undefined> {
-	let handle: Awaited<ReturnType<typeof openFile>> | undefined;
-	try {
-		handle = await openFile(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-		const info = await handle.stat();
-		if (!info.isFile() || info.size > maxBytes) return undefined;
-		const buffer = Buffer.alloc(info.size);
-		let length = 0;
-		while (length < buffer.length) {
-			const { bytesRead } = await handle.read(buffer, length, buffer.length - length, length);
-			if (bytesRead === 0) break;
-			length += bytesRead;
-		}
-		return buffer.toString("utf8", 0, length);
-	} catch {
-		return undefined;
-	} finally {
-		await handle?.close();
-	}
+	return probeFilesystem(root, workspace, await readGitMetadata(root), signal);
 }
 
 async function statPathDigest(
@@ -1338,7 +1549,7 @@ async function statPathDigest(
 async function probeFilesystem(
 	root: string,
 	workspace: ThreatModelWorkspace,
-	git: GitHead | undefined,
+	git: GitMetadata | undefined,
 	signal?: AbortSignal,
 ): Promise<RepoProbe | undefined> {
 	try {
@@ -1383,12 +1594,7 @@ function checkedFreshness(
 	report: WorkspaceFreshnessReport,
 ): NonNullable<SessionWorkspace["freshness"]> {
 	const { workspace } = stored;
-	const savedSurvey = new Map(
-		workspace.surveyFingerprints?.map(({ scopeId, stage, fingerprint }) => [
-			JSON.stringify([scopeId, stage]),
-			fingerprint,
-		]),
-	);
+	const savedSurvey = recordedSurveyFingerprints(workspace);
 	const regeneration = new Map<string, Set<StageId>>();
 	const staleReviewScopes = new Set<string>();
 	for (const { scopeId, stage, action } of report.regenerationTargets) {
@@ -1410,9 +1616,7 @@ function checkedFreshness(
 				(stage) =>
 					unfinished.includes(stage) ||
 					scheduled?.has(stage) ||
-					((stage === "S1" || stage === "S2") &&
-						survey &&
-						survey[stage] !== savedSurvey.get(JSON.stringify([scopeId, stage]))),
+					((stage === "S1" || stage === "S2") && survey && survey[stage] !== savedSurvey.get(scopeId)?.[stage]),
 			),
 		};
 	});
@@ -1438,14 +1642,11 @@ const focusViews: Record<StageId, string> = {
 };
 
 function focusStatus(owner: SessionWorkspace, stored: StoredWorkspace): string {
-	const { scopeId, stage, record, snapshotId } = resolveThreatModelFocus(stored.workspace);
-	const { text, nonce, truncated } = sanitizeToolResult(record?.id ?? scopeId, { maxBytes: 24 });
-	const display = terminalText(
-		text.slice(`[UNTRUSTED DATA ${nonce}]\n`.length, -`\n[END UNTRUSTED DATA ${nonce}]`.length),
-	);
-	const target = (display.trim() || "[hidden]") + (truncated ? "…" : "");
+	const { scopeId, stage, record } = resolveThreatModelFocus(stored.workspace);
+	const sanitized = sanitizeToolResult(record?.id ?? scopeId, { maxBytes: 24 });
+	const display = terminalText(unwrapUntrustedPayload(sanitized));
+	const target = (display.trim() || "[hidden]") + (sanitized.truncated ? "…" : "");
 	const label = `TM · ${focusViews[stage]} · ${target}`;
-	if (snapshotId) return `${label} · snapshot`;
 	const { contests, decisions } = stored.workspace.records;
 	// As with focus grounding, omit review posture above the bounded review budget.
 	if (contests.length && contests.length + decisions.length <= 5_000) {
@@ -1484,9 +1685,7 @@ async function saveCheckedWorkspace(
 		before.workspace.rootScopeId === workspace.rootScopeId &&
 		before.workspace.flowGraph === workspace.flowGraph &&
 		before.workspace.records === workspace.records &&
-		before.workspace.snapshots === workspace.snapshots &&
-		before.workspace.surveyFingerprints === workspace.surveyFingerprints &&
-		before.workspace.completedStages === workspace.completedStages;
+		before.workspace.completions === workspace.completions;
 	if (sameContentRef) {
 		owner.freshness = { ...checked, token: saved.token };
 		return saved;
@@ -1563,8 +1762,8 @@ async function saveCheckedWorkspace(
 	}
 	const beforePending = new Map(checked.pendingStages?.map((row) => [row.scopeId, new Set(row.stages)]));
 	const newlySaved = new Set(
-		saved.workspace.snapshots
-			.slice(before.workspace.snapshots.length)
+		saved.workspace.completions
+			.slice(before.workspace.completions.length)
 			.map(({ scopeId, stage }) => JSON.stringify([scopeId, stage])),
 	);
 	const pendingStages = checked.pendingStages
@@ -1599,7 +1798,7 @@ function saveFailureCode(error: unknown): SaveFailureCode {
 }
 
 function workspaceFailureGuidance(reason: Parameters<typeof describeStageFailure>[0], error: unknown): string {
-	return error instanceof Error && [legacyWorkspaceLockMessage, workspaceCapacityMessage].includes(error.message)
+	return error instanceof Error && error.message === workspaceCapacityMessage
 		? `${reason}: ${error.message}`
 		: describeStageFailure(reason);
 }
@@ -1607,9 +1806,7 @@ function workspaceFailureGuidance(reason: Parameters<typeof describeStageFailure
 function isConflict(error: unknown): boolean {
 	return (
 		error instanceof Error &&
-		["Workspace changed since it was loaded.", "Workspace store is locked.", legacyWorkspaceLockMessage].includes(
-			error.message,
-		)
+		["Workspace changed since it was loaded.", "Workspace store is locked."].includes(error.message)
 	);
 }
 

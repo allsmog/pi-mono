@@ -1,31 +1,6 @@
 import {
-	compileMermaidDfd,
-	getScopeContext,
-	type MermaidDfdShard,
-	type MitigationPriority,
-	type ModelRecordRef,
-	projectLiveMitigationRanks,
-	type RecordPostureSummary,
-	renderEgoGraphDfd,
-	renderLevel1ZoneDfd,
-	renderLevel2ScopeDfd,
-	type ScopeContext,
-	type ScopeCoverageSummary,
-	type StageId,
-	sanitizeToolResult,
-	summarizeContestReview,
-	summarizeRecordPosture,
-	summarizeScopeCoverage,
-	type TerminalDfdView,
-	type ThreatModelWorkspace,
-	type UIFocus,
-	type WorkspaceEvidenceFreshness,
-	type WorkspaceQueryContext,
-} from "@earendil-works/pi-threat-model";
-import {
 	type Component,
 	Input,
-	sliceByColumn,
 	type TUI,
 	truncateToWidth,
 	visibleWidth,
@@ -35,14 +10,31 @@ import type { ExtensionContext } from "../../core/extensions/types.ts";
 import type { Keybinding, KeybindingsManager } from "../../core/keybindings.ts";
 import { DynamicBorder } from "../../modes/interactive/components/dynamic-border.ts";
 import { formatKeyText } from "../../modes/interactive/components/keybinding-hints.ts";
-import { type RenderedMermaid, renderThemedMermaid } from "../../modes/interactive/components/mermaid.ts";
 import type { Theme } from "../../modes/interactive/theme/theme.ts";
+import type { ModelRecordRef, ReviewAction } from "../../threat-model/review.ts";
+import { summarizeContestReview } from "../../threat-model/risk/prioritizer.ts";
+import type { MitigationPriority } from "../../threat-model/risk.ts";
+import { sanitizeToolResult, unwrapUntrustedPayload } from "../../threat-model/security/result-sanitizer.ts";
+import { getScopeContext, type ScopeContext } from "../../threat-model/workspace/hierarchy.ts";
+import {
+	projectLiveMitigationRanks,
+	type RecordPostureSummary,
+	type ScopeCoverageSummary,
+	summarizeRecordPosture,
+	summarizeScopeCoverage,
+	type WorkspaceEvidenceFreshness,
+	type WorkspaceQueryContext,
+} from "../../threat-model/workspace/query-engine.ts";
+import { listRecordedOverrideDecisionIds } from "../../threat-model/workspace/validation.ts";
+import type { StageId, ThreatModelWorkspace, UIFocus } from "../../threat-model/workspace.ts";
 import { resolveThreatModelFocus } from "./compaction.ts";
-import { buildJumpIndex, findJumpEntries, type JumpEntry } from "./fuzzy-jump.ts";
+import { renderLevel1ZoneDfd, renderLevel2ScopeDfd, type TerminalDfdView, terminalUnsafeChars } from "./dfd-views.ts";
 
 type InspectorAction =
 	| { kind: "drill"; scopeId: string }
 	| { kind: "contest"; target: ModelRecordRef; state?: InspectorResumeState }
+	| { kind: "review"; review: RecordReview; target: ModelRecordRef; state: InspectorResumeState }
+	| { kind: "resolve"; contestId: string; state: InspectorResumeState }
 	| { kind: "regenerate"; state?: InspectorResumeState }
 	| { kind: "ask"; state: InspectorResumeState; focus: UIFocus }
 	| { kind: "export-html"; state: InspectorResumeState };
@@ -80,15 +72,47 @@ type View = keyof typeof views;
 const viewOrder: readonly View[] = ["Triage", "Scopes", "DFD", "Scenarios", "Mitigations", "Decisions"];
 
 const facets = ["All", "Boundary", "Now", "Unknown", "Contested", "Stale"] as const;
-type Facet = (typeof facets)[number];
-const diagramModes = ["Zones", "Scope", "Ego", "Mermaid"] as const;
+// Review filters cycle on their own binding, so the risk filters keep their order.
+const reviewFacets = [
+	"All",
+	"Needs review",
+	"Draft",
+	"Revision requested",
+	"Accepted",
+	"Rejected",
+	"Deferred",
+	"Edited",
+] as const;
+type Facet = (typeof facets)[number] | (typeof reviewFacets)[number];
+const reviewFacetNames: ReadonlySet<Facet> = new Set(reviewFacets.slice(1));
+
+/** Review status of a record, by the exported report's rules. */
+type ReviewStatus = "draft" | "contested" | "revision-requested" | "accepted" | "rejected" | "deferred" | "edited";
+const reviewLabels = {
+	draft: "Draft",
+	contested: "Contested",
+	"revision-requested": "Revision requested",
+	accepted: "Accepted",
+	rejected: "Rejected",
+	deferred: "Deferred",
+	edited: "Edited",
+} as const satisfies Record<ReviewStatus, Facet>;
+const needsReview: ReadonlySet<ReviewStatus> = new Set(["draft", "contested", "revision-requested"]);
+
+type RecordReview = Exclude<ReviewAction["kind"], "resolve">;
+const reviewBindings = [
+	["app.threatModel.accept", "accept"],
+	["app.threatModel.reject", "reject"],
+	["app.threatModel.defer", "defer"],
+	["app.threatModel.requestRevision", "revise"],
+] as const satisfies readonly (readonly [Keybinding, RecordReview])[];
+const diagramModes = ["Zones", "Scope"] as const;
 type DiagramMode = (typeof diagramModes)[number];
 const maxSearchLength = 160;
 
 /** Session-local coordinates and controls; never serialized with the model or chat. */
 export interface InspectorResumeState {
 	scopeId: string;
-	snapshotId?: string;
 	view: View;
 	selection?: RowIdentity;
 	focus: UIFocus;
@@ -97,10 +121,6 @@ export interface InspectorResumeState {
 	search: string;
 	detailVisible: boolean;
 	diagramMode: DiagramMode;
-	egoComponentId?: string;
-	shardIndex: number;
-	pan: number;
-	scroll: number;
 }
 
 export type RowIdentity = ModelRecordRef | { kind: "contest" | "decision"; id: string };
@@ -115,7 +135,6 @@ const stageViews: Record<StageId, View> = {
 	S7: "Decisions",
 };
 const priorityOrder: Record<MitigationPriority["priority"], number> = { now: 0, next: 1, later: 2, unranked: 3 };
-const minDiagramWidth = 64;
 const wideTriageWidth = 92;
 
 type LiveMitigationRank = ReturnType<typeof projectLiveMitigationRanks>[number];
@@ -157,16 +176,17 @@ function modelRow(
 	return { label, detail, stage, ref: { kind, id: record.id }, evidenceIds: record.evidenceIds };
 }
 
-// Queries are never rendered directly; reject terminal controls before using them in either input mode.
-function editQuery(input: Input, data: string): boolean {
+// Queries are never rendered directly; reject terminal controls before using them.
+function editQuery(input: Input, data: string): void {
 	const previous = input.getValue();
 	input.handleInput(data);
 	const value = input.getValue();
-	if (value.length > maxSearchLength || /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(value)) {
-		input.setValue(previous);
-		return false;
-	}
-	return previous !== value;
+	if (value.length > maxSearchLength || /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(value)) input.setValue(previous);
+}
+
+/** Clip every line to the terminal width, with an ellipsis when there is room for one. */
+function fitLines(lines: readonly string[], width: number): string[] {
+	return lines.map((line) => truncateToWidth(line, width, width >= 4 ? "…" : ""));
 }
 
 const minTerminalTextCache = 2048;
@@ -189,12 +209,13 @@ function terminalText(text: string): string {
 		terminalTextCache.set(text, cached);
 		return cached;
 	}
-	const { text: sanitized, nonce, truncated } = sanitizeToolResult(text, { maxBytes: 360 });
-	const payload = sanitized.slice(`[UNTRUSTED DATA ${nonce}]\n`.length, -`\n[END UNTRUSTED DATA ${nonce}]`.length);
+	const sanitized = sanitizeToolResult(text, { maxBytes: 360 });
+	const { truncated } = sanitized;
+	const payload = unwrapUntrustedPayload(sanitized);
 	const result =
 		!payload && truncated
 			? "[omitted: value exceeds display limit]"
-			: payload.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, " ") + (truncated ? "…" : "");
+			: payload.replace(terminalUnsafeChars, " ") + (truncated ? "…" : "");
 	for (const oldest of terminalTextCache.keys()) {
 		if (terminalTextCache.size < terminalTextCacheLimit) break;
 		terminalTextCache.delete(oldest);
@@ -242,6 +263,16 @@ function createTargetResolver(records: Records): TargetResolver {
 	const mitigations = lazily(() => firstById(records.mitigationPriorities));
 	const evidence = lazily(() => firstById(records.evidence));
 	return (target, fallbackScopeId) => {
+		// Records with their own scope open in that scope; scenario-linked records open in their scenario's scope.
+		const inScope = (record: { title: string; scopeId: string } | undefined, view: View) => ({
+			title: record?.title,
+			scopeId: record?.scopeId ?? fallbackScopeId,
+			view: record ? view : undefined,
+		});
+		const viaScenario = (record: { scenarioId: string } | undefined, title: string | undefined, view: View) => {
+			const scenario = record ? scenarios().get(record.scenarioId) : undefined;
+			return { title, scopeId: scenario?.scopeId ?? fallbackScopeId, view: scenario ? view : undefined };
+		};
 		switch (target.kind) {
 			case "objective": {
 				const record = objectives().get(target.id);
@@ -256,56 +287,26 @@ function createTargetResolver(records: Records): TargetResolver {
 					view: record ? "Scopes" : undefined,
 				};
 			}
-			case "trust-zone": {
-				const record = trustZones().get(target.id);
-				return {
-					title: record?.title,
-					scopeId: record?.scopeId ?? fallbackScopeId,
-					view: record ? "DFD" : undefined,
-				};
-			}
-			case "data-flow": {
-				const record = dataFlows().get(target.id);
-				return {
-					title: record?.title,
-					scopeId: record?.scopeId ?? fallbackScopeId,
-					view: record ? "DFD" : undefined,
-				};
-			}
-			case "scenario": {
-				const record = scenarios().get(target.id);
-				return {
-					title: record?.title,
-					scopeId: record?.scopeId ?? fallbackScopeId,
-					view: record ? "Scenarios" : undefined,
-				};
-			}
+			case "trust-zone":
+				return inScope(trustZones().get(target.id), "DFD");
+			case "data-flow":
+				return inScope(dataFlows().get(target.id), "DFD");
+			case "scenario":
+				return inScope(scenarios().get(target.id), "Scenarios");
 			case "control-observation": {
 				const record = controls().get(target.id);
-				const scenario = record ? scenarios().get(record.scenarioId) : undefined;
-				return {
-					title: record?.control,
-					scopeId: scenario?.scopeId ?? fallbackScopeId,
-					view: record && scenario ? "Scenarios" : undefined,
-				};
+				return viaScenario(record, record?.control, "Scenarios");
 			}
 			case "impact-assessment": {
 				const record = impacts().get(target.id);
-				const scenario = record ? scenarios().get(record.scenarioId) : undefined;
-				return {
-					title: record ? `Impact [${record.level}]: ${scenario?.title ?? record.scenarioId}` : undefined,
-					scopeId: scenario?.scopeId ?? fallbackScopeId,
-					view: record && scenario ? "Mitigations" : undefined,
-				};
+				const title = record
+					? `Impact [${record.level}]: ${scenarios().get(record.scenarioId)?.title ?? record.scenarioId}`
+					: undefined;
+				return viaScenario(record, title, "Mitigations");
 			}
 			case "mitigation-priority": {
 				const record = mitigations().get(target.id);
-				const scenario = record ? scenarios().get(record.scenarioId) : undefined;
-				return {
-					title: record?.recommendation,
-					scopeId: scenario?.scopeId ?? fallbackScopeId,
-					view: record && scenario ? "Mitigations" : undefined,
-				};
+				return viaScenario(record, record?.recommendation, "Mitigations");
 			}
 			case "evidence":
 				return { title: evidence().get(target.id)?.summary, scopeId: fallbackScopeId };
@@ -536,6 +537,35 @@ function modelRows(
 	}
 }
 
+function isUnknown(row: InspectorRow): boolean {
+	return row.unknown === true || row.evidenceIds?.length === 0;
+}
+
+function hasStaleEvidence(
+	row: InspectorRow,
+	evidenceFreshness: ReadonlyMap<string, WorkspaceEvidenceFreshness> | undefined,
+): boolean {
+	return row.evidenceIds?.some((id) => evidenceFreshness?.get(id) === "stale") === true;
+}
+
+function recordPosture(
+	row: InspectorRow,
+	posture: ReadonlyMap<string, RecordPostureSummary> | undefined,
+): RecordPostureSummary | undefined {
+	return row.ref && posture?.get(`${row.ref.kind}:${row.ref.id}`);
+}
+
+// A live mitigation rank carries its own open contests; other records use the scope's review posture.
+function openContestCount(row: InspectorRow, posture: ReadonlyMap<string, RecordPostureSummary> | undefined): number {
+	return row.openContestCount ?? recordPosture(row, posture)?.openContestCount ?? 0;
+}
+
+// Each filter binding cycles its own list; switching lists starts at that list's first filter.
+function nextFacet(cycle: readonly Facet[], current: Facet): Facet {
+	const index = cycle.indexOf(current);
+	return cycle[index < 0 ? 1 : (index + 1) % cycle.length];
+}
+
 function triageRows(
 	workspace: ThreatModelWorkspace,
 	context: ScopeContext,
@@ -547,12 +577,7 @@ function triageRows(
 	const scenarios = modelRows(workspace, context, "Scenarios", liveRanks);
 	const mitigations = modelRows(workspace, context, "Mitigations", liveRanks);
 	const flows = modelRows(workspace, context, "DFD", liveRanks);
-	const isUnknown = (row: InspectorRow) => row.unknown || row.evidenceIds?.length === 0;
-	const isStale = (row: InspectorRow) =>
-		row.evidenceIds?.some((id) => evidenceFreshness?.get(id) === "stale") === true;
-	const isContested = (row: InspectorRow) =>
-		(row.openContestCount ?? (row.ref ? posture?.get(`${row.ref.kind}:${row.ref.id}`)?.openContestCount : 0) ?? 0) >
-		0;
+	const isStale = (row: InspectorRow) => hasStaleEvidence(row, evidenceFreshness);
 	const seen = new Set<string>();
 	const result: InspectorRow[] = [];
 	const push = (rows: readonly InspectorRow[], triageGroup: TriageGroup) => {
@@ -589,7 +614,7 @@ function triageRows(
 		"Unknown",
 	);
 	push(
-		[...scopes, ...flows, ...scenarios, ...mitigations].filter((row) => isContested(row)),
+		[...scopes, ...flows, ...scenarios, ...mitigations].filter((row) => openContestCount(row, posture) > 0),
 		"Action",
 	);
 	push(
@@ -608,7 +633,6 @@ class ThreatModelInspector implements Component {
 	private readonly done: (result: InspectorResult) => void;
 	private readonly workspace: ThreatModelWorkspace;
 	private readonly resolveTarget: TargetResolver;
-	private readonly savedSnapshotFocus: UIFocus | undefined;
 	private readonly evidence;
 	private readonly evidenceFreshness;
 	private readonly queryContext: WorkspaceQueryContext;
@@ -620,33 +644,22 @@ class ThreatModelInspector implements Component {
 	private rows: InspectorRow[] = [];
 	private unfilteredRows: InspectorRow[] = [];
 	private openContestIds?: ReadonlySet<string>;
+	// The inspector's workspace never changes, so confirmed-edit decisions are found once, when first needed.
+	private readonly overrideDecisionIds = lazily(() => listRecordedOverrideDecisionIds(this.workspace));
 	private view: View;
 	private facet: Facet = "All";
 	private search = "";
 	private searchInput?: Input;
-	private jumpIndex?: JumpEntry[];
-	private jump?: { input: Input; entries: JumpEntry[]; selection: number; pageSize: number };
 	private unfilteredFocus?: RowIdentity;
 	private helpVisible = false;
 	private finished = false;
 	private diagramMode: DiagramMode;
-	private egoComponentId?: string;
 	private diagramFlowIds: ReadonlySet<string> = new Set();
 	private diagramModel?: ReturnType<typeof diagramModel>;
 	private contextual?: { key: string; result: TerminalDfdView };
 	private selection = 0;
 	private detailVisible = false;
 	private pageSize = 1;
-	private shards?: MermaidDfdShard[] | null;
-	private shardIndex = 0;
-	private readonly diagrams = new Map<string, RenderedMermaid | undefined>();
-	private relatedShards: number[] = [];
-	private pan = 0;
-	private panLimit = 0;
-	private panStep = 1;
-	private scroll = 0;
-	private scrollLimit = 0;
-	private scrollStep = 1;
 	private notice?: string;
 
 	constructor(
@@ -665,27 +678,21 @@ class ThreatModelInspector implements Component {
 		this.keys = keys;
 		this.done = done;
 		this.focus = resolveThreatModelFocus(workspace);
-		const snapshot = workspace.snapshots.find(({ id }) => id === this.focus.snapshotId);
-		this.savedSnapshotFocus = snapshot ? this.focus : undefined;
-		this.workspace = snapshot ? { ...workspace, records: snapshot.records } : workspace;
+		this.workspace = workspace;
 		this.resolveTarget = createTargetResolver(this.workspace.records);
 		sizeTerminalTextCache(this.workspace);
 		this.evidence = new Map(this.workspace.records.evidence.map((item) => [item.id, item]));
 		this.queryContext = queryContext;
 		this.notice = notice;
 		this.evidenceFreshness = new Map(
-			(snapshot ? [] : (queryContext.evidenceFreshness ?? [])).map(({ evidenceId, status }) => [evidenceId, status]),
+			(queryContext.evidenceFreshness ?? []).map(({ evidenceId, status }) => [evidenceId, status]),
 		);
-		if (
-			resume &&
-			(resume.snapshotId !== snapshot?.id || !this.workspace.records.scopes.some(({ id }) => id === resume?.scopeId))
-		) {
+		if (resume && !workspace.records.scopes.some(({ id }) => id === resume?.scopeId)) {
 			this.notice ??= "Previous selection is no longer available.";
 			resume = undefined;
 		}
 		this.context = getScopeContext(this.workspace, resume?.scopeId ?? this.focus.scopeId);
-		this.view =
-			!snapshot && this.focus.stage === "S1" && !this.focus.record ? "Triage" : stageViews[this.focus.stage];
+		this.view = this.focus.stage === "S1" && !this.focus.record ? "Triage" : stageViews[this.focus.stage];
 		this.diagramMode = this.defaultDiagramMode();
 		this.refreshScopeSummaries();
 		if (resume) this.restore(resume);
@@ -695,7 +702,6 @@ class ThreatModelInspector implements Component {
 	private returnState(): InspectorResumeState {
 		return {
 			scopeId: this.context.scope.id,
-			snapshotId: this.savedSnapshotFocus?.snapshotId,
 			view: this.view,
 			selection: rowIdentity(this.rows[this.selection]),
 			focus: this.focus,
@@ -704,10 +710,6 @@ class ThreatModelInspector implements Component {
 			search: this.search,
 			detailVisible: this.detailVisible,
 			diagramMode: this.diagramMode,
-			egoComponentId: this.egoComponentId,
-			shardIndex: this.shardIndex,
-			pan: this.pan,
-			scroll: this.scroll,
 		};
 	}
 
@@ -727,13 +729,6 @@ class ThreatModelInspector implements Component {
 		if (!state.focus.record) this.setFocus(state.scopeId, state.focus.stage);
 		this.unfilteredFocus = state.unfilteredFocus;
 		this.detailVisible = state.detailVisible;
-		const ego = state.egoComponentId;
-		if (ego && this.workspace.flowGraph.nodes.some(({ id }) => id === ego)) this.egoComponentId = ego;
-		if (this.view === "DFD" && this.diagramMode === "Mermaid" && this.getShards()?.[state.shardIndex]) {
-			this.shardIndex = state.shardIndex;
-			this.pan = state.pan;
-			this.scroll = state.scroll;
-		}
 	}
 
 	private finish(result: InspectorResult): void {
@@ -742,19 +737,11 @@ class ThreatModelInspector implements Component {
 		this.done(result);
 	}
 
-	private requestExport(): void {
-		this.finish({
-			focus: this.savedSnapshotFocus ?? this.focus,
-			action: { kind: "export-html", state: this.returnState() },
-		});
-	}
-
 	private searchPrompt(): string {
 		return `Search (${this.bindingText("tui.select.confirm") || this.bindingText("tui.input.submit")} applies; ! excludes): `;
 	}
 
 	invalidate(): void {
-		this.diagrams.clear();
 		this.contextual = undefined;
 	}
 
@@ -766,11 +753,6 @@ class ThreatModelInspector implements Component {
 		const parent = this.context.scope.parentId;
 		const matches = (binding: Keybinding) => this.keys.matches(data, binding);
 		const cancel = matches("tui.select.cancel");
-		if (this.jump) {
-			this.handleJumpInput(data);
-			if (!this.finished) this.tui.requestRender();
-			return;
-		}
 		if (this.searchInput) {
 			if (cancel) {
 				this.searchInput = undefined;
@@ -778,8 +760,7 @@ class ThreatModelInspector implements Component {
 				this.rememberUnfilteredFocus();
 				this.search = this.searchInput.getValue().trim();
 				this.searchInput = undefined;
-				const currentIdentity = rowIdentity(this.rows[this.selection]) ?? this.focus.record;
-				this.applyFilters(this.facet === "All" && !this.search ? this.unfilteredFocus : currentIdentity);
+				this.reapplyFilters();
 			} else {
 				editQuery(this.searchInput, data);
 			}
@@ -798,11 +779,10 @@ class ThreatModelInspector implements Component {
 		const previousView = matches("app.threatModel.prevView");
 		const nextView = matches("app.threatModel.nextView");
 		const directView = viewOrder.find((view) => matches(views[view].binding));
-		const mermaid = this.view === "DFD" && this.diagramMode === "Mermaid";
+		const review = reviewBindings.find(([binding]) => matches(binding))?.[1];
 		if (cancel) {
 			if (!this.dismissLocalMode()) {
-				// Snapshot focus is valid only at its captured scope and stage.
-				this.finish({ focus: this.savedSnapshotFocus ?? this.focus });
+				this.finish({ focus: this.focus });
 				return;
 			}
 		} else if (matches("app.threatModel.back")) {
@@ -815,18 +795,6 @@ class ThreatModelInspector implements Component {
 			this.openView(
 				directView ?? viewOrder[(index + (previousView ? -1 : 1) + viewOrder.length) % viewOrder.length],
 			);
-		} else if (matches("app.threatModel.jump")) {
-			this.jumpIndex ??= buildJumpIndex(
-				this.workspace.records,
-				[...viewOrder, "Keyboard help", "Export HTML"],
-				terminalText,
-			);
-			this.jump = {
-				input: new Input({ prompt: "Jump: " }),
-				entries: findJumpEntries(this.jumpIndex, "", this.focus.scopeId),
-				selection: 0,
-				pageSize: 1,
-			};
 		} else if (matches("app.threatModel.help")) {
 			this.helpVisible = true;
 		} else if (matches("app.threatModel.search")) {
@@ -837,51 +805,55 @@ class ThreatModelInspector implements Component {
 				if (input.getValue() !== clean) input.setValue(clean);
 			}
 			this.searchInput = input;
-		} else if (matches("app.threatModel.facet")) {
+		} else if (matches("app.threatModel.facet") || matches("app.threatModel.reviewFilter")) {
 			this.rememberUnfilteredFocus();
-			this.facet = facets[(facets.indexOf(this.facet) + 1) % facets.length];
-			const currentIdentity = rowIdentity(this.rows[this.selection]) ?? this.focus.record;
-			this.applyFilters(this.facet === "All" && !this.search ? this.unfilteredFocus : currentIdentity);
+			this.facet = nextFacet(matches("app.threatModel.facet") ? facets : reviewFacets, this.facet);
+			this.reapplyFilters();
 		} else if (matches("app.threatModel.clearFacet")) {
 			if (this.facet !== "All") {
 				this.facet = "All";
-				const currentIdentity = rowIdentity(this.rows[this.selection]) ?? this.focus.record;
-				this.applyFilters(this.facet === "All" && !this.search ? this.unfilteredFocus : currentIdentity);
+				this.reapplyFilters();
 			}
 		} else if (this.view === "DFD" && matches("app.threatModel.mode")) {
 			this.changeDiagramMode(diagramModes[(diagramModes.indexOf(this.diagramMode) + 1) % diagramModes.length]);
 		} else if (row?.ref && matches("app.threatModel.ask")) {
 			const focus: UIFocus = { ...this.focus, stage: row.stage ?? views[this.view].stage, record: row.ref };
 			this.finish({
-				focus: this.savedSnapshotFocus ?? this.focus,
+				focus: this.focus,
 				action: { kind: "ask", state: this.returnState(), focus },
 			});
 			return;
 		} else if (matches("app.threatModel.exportHtml")) {
-			this.requestExport();
+			this.finish({
+				focus: this.focus,
+				action: { kind: "export-html", state: this.returnState() },
+			});
 			return;
-		} else if (!this.savedSnapshotFocus && row?.ref && matches("app.threatModel.contest")) {
+		} else if (row?.ref && matches("app.threatModel.contest")) {
 			this.setFocus(this.focus.scopeId, row.stage ?? views[this.view].stage, row.ref);
 			this.finish({
 				focus: this.focus,
 				action: { kind: "contest", target: row.ref, state: this.returnState() },
 			});
 			return;
-		} else if (!this.savedSnapshotFocus && matches("app.threatModel.regenerate")) {
+		} else if (row?.ref && review) {
+			this.setFocus(this.focus.scopeId, row.stage ?? views[this.view].stage, row.ref);
+			this.finish({
+				focus: this.focus,
+				action: { kind: "review", review, target: row.ref, state: this.returnState() },
+			});
+			return;
+		} else if (row && matches("app.threatModel.resolveContest")) {
+			const contestId = this.openContestOf(row);
+			if (contestId === undefined) {
+				this.notice = "The selected item has no open contest.";
+			} else {
+				this.finish({ focus: this.focus, action: { kind: "resolve", contestId, state: this.returnState() } });
+				return;
+			}
+		} else if (matches("app.threatModel.regenerate")) {
 			this.finish({ focus: this.focus, action: { kind: "regenerate", state: this.returnState() } });
 			return;
-		} else if (mermaid && matches("app.threatModel.panLeft")) {
-			if (this.panLimit > 0) this.pan = Math.max(0, this.pan - this.panStep);
-		} else if (mermaid && matches("app.threatModel.panRight")) {
-			if (this.panLimit > 0) this.pan = Math.min(this.panLimit, this.pan + this.panStep);
-		} else if (mermaid && matches("app.threatModel.panUp")) {
-			if (this.scrollLimit > 0) this.scroll = Math.max(0, this.scroll - this.scrollStep);
-		} else if (mermaid && matches("app.threatModel.panDown")) {
-			if (this.scrollLimit > 0) this.scroll = Math.min(this.scrollLimit, this.scroll + this.scrollStep);
-		} else if (mermaid && this.shards && this.shards.length > 1 && matches("tui.editor.cursorLeft")) {
-			this.changeShard((this.shardIndex - 1 + this.shards.length) % this.shards.length);
-		} else if (mermaid && this.shards && this.shards.length > 1 && matches("tui.editor.cursorRight")) {
-			this.changeShard((this.shardIndex + 1) % this.shards.length);
 		} else if (parent && (matches("tui.editor.cursorLeft") || matches("app.tree.foldOrUp"))) {
 			this.openScope(parent, { kind: "scope", id: this.focus.scopeId });
 		} else if (this.view === "Triage" && row?.ref && row.stage && matches("tui.editor.cursorRight")) {
@@ -896,18 +868,16 @@ class ThreatModelInspector implements Component {
 		} else if (row?.childScopeId && (matches("app.tree.unfoldOrDown") || matches("tui.editor.cursorRight"))) {
 			this.openScope(row.childScopeId);
 		} else if (matches("tui.select.up") || matches("app.threatModel.rowUp")) {
-			this.moveSelection(-1);
+			this.select(this.selection - 1);
 		} else if (matches("tui.select.down") || matches("app.threatModel.rowDown")) {
-			this.moveSelection(1);
+			this.select(this.selection + 1);
 		} else if (matches("tui.select.pageUp")) {
-			this.moveSelection(-this.pageSize);
+			this.select(this.selection - this.pageSize);
 		} else if (matches("tui.select.pageDown")) {
-			this.moveSelection(this.pageSize);
+			this.select(this.selection + this.pageSize);
 		} else if (row && matches("tui.select.confirm")) {
 			if (!row.childScopeId) {
 				this.detailVisible = !this.detailVisible;
-			} else if (this.savedSnapshotFocus) {
-				this.openScope(row.childScopeId);
 			} else {
 				this.finish({ focus: this.focus, action: { kind: "drill", scopeId: row.childScopeId } });
 				return;
@@ -917,57 +887,6 @@ class ThreatModelInspector implements Component {
 			return;
 		}
 		if (!this.finished) this.tui.requestRender();
-	}
-
-	private handleJumpInput(data: string): void {
-		const jump = this.jump;
-		if (!jump) return;
-		const matches = (binding: Keybinding) => this.keys.matches(data, binding);
-		if (matches("tui.select.cancel")) {
-			this.jump = undefined;
-		} else if (matches("tui.select.confirm") || matches("tui.input.submit")) {
-			const selected = jump.entries[jump.selection];
-			if (!selected) return;
-			this.jump = undefined;
-			switch (selected.category) {
-				case "command":
-					if (selected.command === "Export HTML") {
-						this.requestExport();
-						return;
-					}
-					if (selected.command === "Keyboard help") this.helpVisible = true;
-					else this.openView(selected.command);
-					break;
-				case "scope":
-					this.openRecord(selected.scopeId, "Scopes", selected.ref);
-					break;
-				case "zone":
-				case "flow":
-					this.openRecord(selected.scopeId, "DFD", selected.ref);
-					break;
-				case "threat":
-					this.openRecord(selected.scopeId, "Scenarios", selected.ref);
-					break;
-				case "mitigation":
-					this.openRecord(selected.scopeId, "Mitigations", selected.ref);
-					break;
-				case "contest":
-				case "decision":
-					this.openRecord(selected.scopeId, "Decisions", selected.ref, selected.selection);
-					break;
-			}
-			this.detailVisible = selected.category !== "command";
-		} else if (matches("tui.select.up") || matches("tui.select.pageUp")) {
-			jump.selection = Math.max(0, jump.selection - (matches("tui.select.up") ? 1 : jump.pageSize));
-		} else if (matches("tui.select.down") || matches("tui.select.pageDown")) {
-			jump.selection = Math.max(
-				0,
-				Math.min(jump.entries.length - 1, jump.selection + (matches("tui.select.down") ? 1 : jump.pageSize)),
-			);
-		} else if (editQuery(jump.input, data) && this.jumpIndex) {
-			jump.entries = findJumpEntries(this.jumpIndex, jump.input.getValue(), this.focus.scopeId);
-			jump.selection = 0;
-		}
 	}
 
 	private dismissLocalMode(): boolean {
@@ -987,10 +906,7 @@ class ThreatModelInspector implements Component {
 
 	render(width: number): readonly string[] {
 		const bounds = Math.max(1, this.tui.terminal.rows - 4);
-		if (this.jump) return this.jumpLines(width, bounds);
-		if (this.helpVisible) {
-			return this.helpLines(width, bounds).map((line) => truncateToWidth(line, width, width >= 4 ? "…" : ""));
-		}
+		if (this.helpVisible) return fitLines(this.helpLines(width, bounds), width);
 		const row = this.rows[this.selection];
 		if (this.view === "Triage") return this.triageLines(row, width, bounds);
 		const diagramView = this.view === "DFD";
@@ -1008,23 +924,10 @@ class ThreatModelInspector implements Component {
 		const listRoom = room - details.length;
 		// Keep records navigable beside the diagram; on short screens the list takes priority.
 		const diagramBudget = listRoom - Math.min(3, Math.max(1, this.rows.length));
-		this.panLimit = 0;
-		this.scrollLimit = 0;
 		if (this.view === "DFD" && diagramBudget <= 0) this.contextual = undefined;
-		const diagram =
-			this.view === "DFD" && diagramBudget > 0
-				? this.diagramMode === "Mermaid"
-					? this.mermaidLines(row, width, diagramBudget)
-					: this.contextualLines(row, width, diagramBudget)
-				: [];
+		const diagram = this.view === "DFD" && diagramBudget > 0 ? this.contextualLines(row, width, diagramBudget) : [];
 		this.pageSize = Math.max(1, Math.min(10, listRoom - diagram.length));
-		const displayedRows = this.displayedRows();
-		const displayedSelection = row ? displayedRows.indexOf(row) : -1;
-		const start = Math.max(
-			0,
-			Math.min(displayedSelection - Math.floor(this.pageSize / 2), displayedRows.length - this.pageSize),
-		);
-		const body = displayedRows.slice(start, start + this.pageSize).map((entry) => this.rowLine(entry, row));
+		const body = this.pageLines();
 		if (!body.length) {
 			const empty =
 				this.search || this.facet !== "All"
@@ -1035,15 +938,22 @@ class ThreatModelInspector implements Component {
 			body.push(this.theme.fg("muted", empty));
 		}
 		const hint = footerRoom ? this.hintLine(row, width) : "";
-		return [...header, ...diagram, ...body, ...details, ...(hint ? [hint] : [])].map((line) =>
-			truncateToWidth(line, width, width >= 4 ? "…" : ""),
-		);
+		return fitLines([...header, ...diagram, ...body, ...details, ...(hint ? [hint] : [])], width);
 	}
 
-	private rowLine(entry: InspectorRow, row: InspectorRow | undefined): string {
-		const selected = entry === row;
-		const contested =
-			this.view !== "Decisions" && (entry.openContestCount ?? this.recordPosture(entry)?.openContestCount);
+	/** Render the page of rows around the selection that fits the current page size. */
+	private pageLines(): string[] {
+		const start = Math.max(
+			0,
+			Math.min(this.selection - Math.floor(this.pageSize / 2), this.rows.length - this.pageSize),
+		);
+		return this.rows
+			.slice(start, start + this.pageSize)
+			.map((entry, index) => this.rowLine(entry, start + index === this.selection));
+	}
+
+	private rowLine(entry: InspectorRow, selected: boolean): string {
+		const contested = this.view !== "Decisions" && openContestCount(entry, this.posture) > 0;
 		const markers = `${entry.confirmed ? "✓ " : ""}${contested ? "Contested · " : ""}`;
 		const label = entry.triageGroup ? `${entry.triageGroup} · ${entry.label.trimStart()}` : entry.label;
 		return this.theme.fg(selected ? "accent" : "text", `${selected ? "→ " : "  "}${markers}${label}`);
@@ -1055,8 +965,17 @@ class ThreatModelInspector implements Component {
 		const hint = bounds >= 3 ? this.hintLine(row, width) : "";
 		const room = Math.max(1, bounds - header.length - Number(Boolean(hint)));
 		const counts: Record<TriageGroup, number> = { Risk: 0, Unknown: 0, Action: 0 };
-		for (const { triageGroup } of this.rows) if (triageGroup) counts[triageGroup]++;
-		const summary = this.theme.fg("muted", triageGroups.map((group) => `${group}: ${counts[group]}`).join("   "));
+		let unreviewed = 0;
+		for (const row of this.rows) {
+			if (row.triageGroup) counts[row.triageGroup]++;
+			const status = this.reviewStatus(row);
+			if (status && needsReview.has(status)) unreviewed++;
+		}
+		const groups = triageGroups.map((group) => `${group}: ${counts[group]}`);
+		const summary = this.theme.fg(
+			"muted",
+			[...groups, this.posture ? `Needs review: ${unreviewed}` : "Review summary unavailable"].join("   "),
+		);
 		const showSummary = room >= 3;
 		const bodyRoom = room - Number(showSummary);
 		const listWidth = wide ? Math.floor(width * 0.56) : width;
@@ -1068,11 +987,7 @@ class ThreatModelInspector implements Component {
 			: Math.min(3, Math.floor(bodyRoom / 2));
 		const detailRoom = Math.max(0, Math.min(details.length, wide ? bodyRoom : maxStackedDetail));
 		this.pageSize = Math.max(1, Math.min(14, wide ? bodyRoom : bodyRoom - detailRoom));
-		const start = Math.max(
-			0,
-			Math.min(this.selection - Math.floor(this.pageSize / 2), this.rows.length - this.pageSize),
-		);
-		const list = this.rows.slice(start, start + this.pageSize).map((entry) => this.rowLine(entry, row));
+		const list = this.pageLines();
 		if (!list.length) {
 			list.push(
 				this.theme.fg(
@@ -1091,91 +1006,26 @@ class ThreatModelInspector implements Component {
 					return `${left}${spacer}${this.theme.fg("borderMuted", " │ ")}${displayedDetails[index] ?? ""}`;
 				})
 			: [...list, ...displayedDetails];
-		return [...header, ...(showSummary ? [summary] : []), ...body, ...(hint ? [hint] : [])]
-			.slice(0, bounds)
-			.map((line) => truncateToWidth(line, width, width >= 4 ? "…" : ""));
+		return fitLines(
+			[...header, ...(showSummary ? [summary] : []), ...body, ...(hint ? [hint] : [])].slice(0, bounds),
+			width,
+		);
 	}
 
 	private triageDetailLines(row: InspectorRow, width: number): string[] {
 		if (this.detailVisible) return this.detailLines(row, width);
 		return [
-			this.theme.fg("muted", `${row.triageGroup ?? "Record"} · Model only`),
+			this.theme.fg("muted", `${row.triageGroup ?? "Record"} · ${this.reviewLabel(row)}`),
 			...wrapTextWithAnsi(row.rankDetail ?? row.detail ?? "", width)
 				.slice(0, 2)
 				.map((line) => this.theme.fg("muted", line)),
 		];
 	}
 
-	private jumpLines(width: number, bounds: number): string[] {
-		const jump = this.jump;
-		if (!jump) return [];
-		const { theme } = this;
-		const query = jump.input.getValue();
-		const safeQuery = terminalText(query);
-		const queryLine = query === safeQuery ? jump.input.render(width)[0] : theme.fg("accent", `Jump: ${safeQuery}`);
-		const header = [
-			theme.fg("accent", theme.bold("Threat model · Jump")),
-			queryLine,
-			theme.fg("muted", "@scope  ~zone  #flow  !threat  +mitigation  ?contest  =decision  >command"),
-		].slice(0, Math.max(1, bounds - 1));
-		const current = jump.entries[jump.selection];
-		const room = Math.max(0, bounds - header.length);
-		const footer =
-			room >= 3
-				? [
-						theme.fg(
-							"dim",
-							[
-								`${this.bindingText("tui.select.up")}/${this.bindingText("tui.select.down")} select`,
-								`${this.bindingText("tui.select.confirm") || this.bindingText("tui.input.submit")} open`,
-								`${this.bindingText("tui.select.cancel")} cancel`,
-							].join(" · "),
-						),
-					]
-				: [];
-		const preview =
-			current && room >= 5
-				? [
-						theme.fg(
-							"muted",
-							current.category === "command"
-								? "Local navigation"
-								: `${current.scopeLabel} · ${current.displayId}`,
-						),
-						...wrapTextWithAnsi(current.preview, width)
-							.slice(0, 2)
-							.map((line) => theme.fg("muted", line)),
-					]
-				: [];
-		jump.pageSize = Math.max(1, Math.min(12, room - footer.length - preview.length));
-		const start = Math.max(
-			0,
-			Math.min(jump.selection - Math.floor(jump.pageSize / 2), jump.entries.length - jump.pageSize),
-		);
-		const items = jump.entries.slice(start, start + jump.pageSize).map((entry, index) => {
-			const selected = start + index === jump.selection;
-			const context =
-				entry.category === "command"
-					? ""
-					: entry.category === "scope"
-						? entry.parentScopeLabel
-							? ` · ${entry.parentScopeLabel}`
-							: ""
-						: ` · ${entry.scopeLabel}`;
-			return theme.fg(
-				selected ? "accent" : "text",
-				`${selected ? "→ " : "  "}${entry.category} · ${entry.label}${context}`,
-			);
-		});
-		if (!items.length) items.push(theme.fg("muted", "No matching records or commands."));
-		return [...header, ...items, ...preview, ...footer]
-			.slice(0, bounds)
-			.map((line) => truncateToWidth(line, width, width >= 4 ? "…" : ""));
-	}
-
 	private headerLines(width: number, room: number): string[] {
 		const { theme } = this;
-		const diagram = this.view === "DFD" ? ` · ${this.diagramModeLabel()}` : "";
+		const diagram =
+			this.view === "DFD" ? ` · ${this.diagramMode === "Zones" ? "Level 1 · Zones" : "Level 2 · Scope"}` : "";
 		const title = theme.fg("accent", theme.bold(`Threat model · ${this.view}${diagram}`));
 		const crumbs = this.context.breadcrumbs;
 		const trail = crumbs.length > 3 ? [crumbs[0], undefined, ...crumbs.slice(-2)] : crumbs;
@@ -1191,7 +1041,7 @@ class ThreatModelInspector implements Component {
 				return theme.fg(view === this.view ? "accent" : "dim", view === this.view ? `[${label}]` : label);
 			})
 			.join("  ");
-		const alert = this.savedSnapshotFocus ? theme.fg("muted", "Read-only snapshot") : this.coverageAlert();
+		const alert = this.coverageAlert();
 		const crumb = theme.fg("muted", fittedPath);
 		const trailAndTabs = `${crumb}  ${tabs}`;
 		const navigation = visibleWidth(trailAndTabs) <= width ? [trailAndTabs] : [crumb, tabs];
@@ -1272,30 +1122,30 @@ class ThreatModelInspector implements Component {
 			line(key("tui.select.confirm", "app.threatModel.back"), "Details or drill / back to parent or overview"),
 			line(key("tui.editor.cursorRight"), "From Triage or Decisions, open selected record in context."),
 			line(key("app.threatModel.ask"), "Draft a chat question for the selected record (does not send)."),
-			line(key("app.threatModel.exportHtml"), "Export HTML privately (also in Jump: >export html)."),
-			line(
-				key("app.threatModel.jump"),
-				"Jump locally: @scope ~zone #flow !threat +mitigation ?contest =decision >command",
-			),
+			line(key("app.threatModel.exportHtml"), "Export HTML privately."),
 			line(key("app.threatModel.search"), "Search visible records; !term excludes a match. Submit to apply."),
 			line(
 				key("app.threatModel.facet", "app.threatModel.clearFacet"),
 				"Cycle Boundary, Now, Unknown, Contested, Stale / clear facet",
 			),
-			line(key("app.threatModel.mode"), "DFD: Zones, Scope, Ego (one hop), Mermaid"),
-			line(
-				key(
-					"app.threatModel.panLeft",
-					"app.threatModel.panRight",
-					"app.threatModel.panUp",
-					"app.threatModel.panDown",
-				),
-				"Mermaid: pan / scroll diagram",
-			),
-			line(key("tui.editor.cursorLeft", "tui.editor.cursorRight"), "Mermaid: previous / next shard"),
+			line(key("app.threatModel.mode"), "DFD: Zones, Scope"),
 			line(
 				key("app.threatModel.contest", "app.threatModel.regenerate"),
 				"Contest selected record / regenerate live draft",
+			),
+			line(
+				key(
+					"app.threatModel.accept",
+					"app.threatModel.reject",
+					"app.threatModel.defer",
+					"app.threatModel.requestRevision",
+				),
+				"Accept / reject / defer selected record / request a revision. Recorded under your name.",
+			),
+			line(key("app.threatModel.resolveContest"), "Resolve the selected open contest: uphold or dismiss."),
+			line(
+				key("app.threatModel.reviewFilter"),
+				"Cycle Needs review, Draft, Revision requested, Accepted, Rejected, Deferred, Edited",
 			),
 			"Boundary and contest use model records; a Now rank is not a verified finding.",
 			"Unknown includes model gaps; Stale uses only host-checked evidence.",
@@ -1306,34 +1156,31 @@ class ThreatModelInspector implements Component {
 	}
 
 	private hintLine(row: InspectorRow | undefined, width: number): string {
-		const bindingText = (binding: Keybinding) => this.bindingText(binding);
 		const hint = (binding: Keybinding, label: string) => {
-			const key = bindingText(binding);
+			const key = this.bindingText(binding);
 			return key ? `${key} ${label}` : "";
 		};
-		const confirm = row?.childScopeId
-			? this.savedSnapshotFocus
-				? "open child"
-				: "drill"
-			: this.detailVisible
-				? "hide details"
-				: "details";
+		const confirm = row?.childScopeId ? "drill" : this.detailVisible ? "hide details" : "details";
 		const hasLocalMode =
 			this.detailVisible ||
 			Boolean(this.searchInput) ||
 			Boolean(this.search) ||
 			this.facet !== "All" ||
 			(this.view === "DFD" && this.diagramMode !== this.defaultDiagramMode());
-		const tabs = [bindingText("app.threatModel.nextView"), bindingText("app.threatModel.prevView")].filter(Boolean);
-		const horizontal = [bindingText("app.threatModel.panLeft"), bindingText("app.threatModel.panRight")].filter(
+		const tabs = [this.bindingText("app.threatModel.nextView"), this.bindingText("app.threatModel.prevView")].filter(
 			Boolean,
 		);
-		const vertical = [bindingText("app.threatModel.panUp"), bindingText("app.threatModel.panDown")].filter(Boolean);
-		const shards = [bindingText("tui.editor.cursorLeft"), bindingText("tui.editor.cursorRight")].filter(Boolean);
-		const filters = [hint("app.threatModel.search", "search"), hint("app.threatModel.facet", "filter")];
+		const filters = [
+			hint("app.threatModel.search", "search"),
+			hint("app.threatModel.facet", "filter"),
+			hint("app.threatModel.reviewFilter", "review filter"),
+		];
+		const decide = reviewBindings.map(([binding]) => this.bindingText(binding)).filter(Boolean);
 		const review = [
-			!this.savedSnapshotFocus && row?.ref ? hint("app.threatModel.contest", "contest") : "",
-			!this.savedSnapshotFocus ? hint("app.threatModel.regenerate", "regenerate") : "",
+			row?.ref ? hint("app.threatModel.contest", "contest") : "",
+			row?.ref && decide.length ? `${decide.join("/")} review` : "",
+			row && this.openContestOf(row) !== undefined ? hint("app.threatModel.resolveContest", "resolve") : "",
+			hint("app.threatModel.regenerate", "regenerate"),
 		];
 		const canOpenRecord =
 			(this.view === "Triage" && Boolean(row?.ref && row.stage)) ||
@@ -1342,21 +1189,15 @@ class ThreatModelInspector implements Component {
 		const hints = [
 			hint("tui.select.cancel", hasLocalMode ? "dismiss" : "close"),
 			hint("app.threatModel.help", "help"),
-			this.scrollLimit && vertical.length ? `${vertical.join("/")} scroll` : "",
-			this.panLimit && horizontal.length ? `${horizontal.join("/")} pan` : "",
 			...(this.view === "DFD" ? [hint("app.threatModel.mode", "mode"), ...filters] : []),
 			...(this.view === "Scopes" ? review : []),
 			tabs.length ? `${tabs.join("/")} views` : "",
 			...(this.view !== "Scopes" ? review : []),
-			hint("app.threatModel.jump", "jump"),
 			...(this.view !== "DFD" ? filters : []),
 			row ? hint("tui.select.confirm", confirm) : "",
 			canOpenRecord ? hint("tui.editor.cursorRight", "open record") : "",
-			this.view === "DFD" && this.diagramMode === "Mermaid" && this.shards && this.shards.length > 1 && shards.length
-				? `${shards.join("/")} shards`
-				: "",
 			this.context.scope.parentId ? hint("app.threatModel.back", "parent") : "",
-			row?.childScopeId && !this.savedSnapshotFocus ? hint("tui.editor.cursorRight", "browse child") : "",
+			row?.childScopeId ? hint("tui.editor.cursorRight", "browse child") : "",
 			row?.ref ? hint("app.threatModel.ask", "ask in Chat") : "",
 			hint("app.threatModel.exportHtml", "export HTML"),
 		];
@@ -1369,111 +1210,23 @@ class ThreatModelInspector implements Component {
 		return this.theme.fg("dim", line);
 	}
 
-	private getShards(): MermaidDfdShard[] | null {
-		if (this.shards !== undefined) return this.shards;
-		try {
-			this.diagramModel ??= diagramModel(this.workspace);
-			const { graph, records } = this.diagramModel;
-			const dataFlows = records.dataFlows.filter(({ id }) => this.diagramFlowIds.has(id));
-			this.shards = compileMermaidDfd(graph, { ...records, dataFlows }, this.context.scope.id);
-		} catch {
-			this.shards = null;
-		}
-		return this.shards;
-	}
-
-	private changeShard(index: number): void {
-		this.shardIndex = index;
-		this.pan = 0;
-		this.panLimit = 0;
-		this.scroll = 0;
-		this.scrollLimit = 0;
-	}
-
-	private relatedShardIndexes(row: InspectorRow | undefined, shards: MermaidDfdShard[]): number[] {
-		const ref = row?.ref;
-		if (ref?.kind === "data-flow") {
-			return shards.filter(({ dataFlowIds }) => dataFlowIds.includes(ref.id)).map(({ index }) => index);
-		}
-		if (ref?.kind !== "trust-zone") return [];
-		const zone = this.context.trustZones.find(({ id }) => id === ref.id);
-		const components = new Set(zone?.flowNodeIds);
-		const flows = new Set(
-			this.workspace.records.dataFlows
-				.filter(({ sourceZoneId, targetZoneId }) => sourceZoneId === ref.id || targetZoneId === ref.id)
-				.map(({ id }) => id),
-		);
-		return shards
-			.filter(
-				({ componentIds, dataFlowIds }) =>
-					componentIds.some((id) => components.has(id)) || dataFlowIds.some((id) => flows.has(id)),
-			)
-			.map(({ index }) => index);
-	}
-
-	private showRelatedShard(row: InspectorRow | undefined): void {
-		this.relatedShards = [];
-		if (this.view !== "DFD" || this.diagramMode !== "Mermaid" || !row) return;
-		const shards = this.getShards();
-		if (!shards) return;
-		this.relatedShards = this.relatedShardIndexes(row, shards);
-		if (this.relatedShards.length && !this.relatedShards.includes(this.shardIndex)) {
-			this.changeShard(this.relatedShards[0]);
-		}
-	}
-
-	private renderShard(shard: MermaidDfdShard, direction: "LR" | "TD"): RenderedMermaid | undefined {
-		const key = `${shard.index}:${direction}`;
-		if (!this.diagrams.has(key)) {
-			// Lovely Mermaid decodes HTML-style numeric entities once; keep the canonical shard unchanged.
-			const adapted = shard.source.replace(/"([^"\n]*)"/gu, (quoted) => quoted.replace(/#(\d+);/gu, "&#$1;"));
-			const source = direction === "LR" ? adapted : adapted.replace(/^flowchart LR\b/u, "flowchart TD");
-			let art: RenderedMermaid | undefined;
-			try {
-				art = renderThemedMermaid(source, this.theme);
-			} catch {
-				// Renderer failures must not hide the record list.
-			}
-			this.diagrams.set(key, art);
-		}
-		return this.diagrams.get(key);
-	}
-
 	private defaultDiagramMode(): DiagramMode {
 		return this.context.scope.parentId ? "Scope" : "Zones";
 	}
 
-	private diagramModeLabel(): string {
-		switch (this.diagramMode) {
-			case "Zones":
-				return "Level 1 · Zones";
-			case "Scope":
-				return "Level 2 · Scope";
-			case "Ego":
-				return "Ego · one hop";
-			case "Mermaid":
-				return "Mermaid";
-		}
-	}
-
 	private changeDiagramMode(mode: DiagramMode): void {
 		this.diagramMode = mode;
-		this.egoComponentId = undefined;
 		this.contextual = undefined;
 		this.detailVisible = false;
-		this.changeShard(0);
-		this.showRelatedShard(this.rows[this.selection]);
 	}
 
 	private contextualLines(row: InspectorRow | undefined, width: number, room: number): string[] {
 		const muted = (text: string) => this.theme.fg("muted", text);
 		const mode = this.diagramMode;
-		if (mode === "Mermaid") return [];
 		const selectedId = row?.ref?.kind === "data-flow" ? row.ref.id : undefined;
-		const key = JSON.stringify([mode, width, room, selectedId, this.egoComponentId]);
+		const key = JSON.stringify([mode, width, room, selectedId]);
 		if (this.contextual?.key !== key) {
-			const renderer =
-				mode === "Zones" ? renderLevel1ZoneDfd : mode === "Scope" ? renderLevel2ScopeDfd : renderEgoGraphDfd;
+			const renderer = mode === "Zones" ? renderLevel1ZoneDfd : renderLevel2ScopeDfd;
 			try {
 				this.diagramModel ??= diagramModel(this.workspace);
 				const { graph, records } = this.diagramModel;
@@ -1482,12 +1235,9 @@ class ThreatModelInspector implements Component {
 					width,
 					height: Math.max(1, room - 1),
 					selectedId,
-					componentId: this.egoComponentId,
 					flowIds: this.diagramFlowIds,
 				});
-				this.egoComponentId = result.componentId ?? this.egoComponentId;
-				const resolvedKey = JSON.stringify([mode, width, room, selectedId, this.egoComponentId]);
-				this.contextual = { key: resolvedKey, result };
+				this.contextual = { key, result };
 			} catch {
 				this.contextual = undefined;
 				return [muted("DFD unavailable · see records below")];
@@ -1506,116 +1256,28 @@ class ThreatModelInspector implements Component {
 		return [...lines.slice(0, room - Number(Boolean(note))).map(muted), ...(note ? [muted(note)] : [])];
 	}
 
-	private mermaidLines(row: InspectorRow | undefined, width: number, room: number): string[] {
-		const muted = (text: string) => this.theme.fg("muted", text);
-		const shards = this.getShards();
-		const shard = shards?.[this.shardIndex];
-		if (!shards || !shard) return [muted("DFD unavailable · see records below")];
-		const related = this.relatedShards;
-		const relation = !row
-			? "No row selected"
-			: related.includes(shard.index)
-				? row.ref?.kind === "data-flow"
-					? "Selected flow shown"
-					: "Related to selected zone"
-				: related.length
-					? `Selection relates to shard ${related[0] + 1}`
-					: "Selection not mapped to a diagram shard";
-		const title = `DFD ${shard.index + 1}/${shards.length}`;
-		const presence = shard.dataFlowIds.length ? " · Model only" : " · No modeled flow";
-		const resize = muted(`Resize terminal to show DFD · ${title}`);
-		if (!shard.componentIds.length && !shard.dataFlowIds.length) return [muted(`${title}${presence} · ${relation}`)];
-		if (width < minDiagramWidth || room < 4) return [resize];
-		const diagramHeight = room - 1;
-		const lr = this.renderShard(shard, "LR");
-		const lrFits = lr && !lr.warnings.length && lr.width <= width && lr.lines.length <= diagramHeight;
-		const td = lrFits ? undefined : this.renderShard(shard, "TD");
-		const clean = [lr, td].filter((art): art is RenderedMermaid => !!art && !art.warnings.length);
-		const fitting = clean.filter((art) => art.lines.length <= diagramHeight);
-		const art =
-			fitting.find((art) => art.width <= width) ??
-			fitting.sort((a, b) => a.width - b.width)[0] ??
-			clean.sort((a, b) => a.lines.length - b.lines.length || a.width - b.width)[0];
-		if (!art) return [muted("DFD rendering unavailable · see records below")];
-		this.panLimit = Math.max(0, art.width - width);
-		this.panStep = Math.max(1, Math.floor(width / 3));
-		this.pan = Math.min(this.panLimit, this.pan);
-		this.scrollLimit = Math.max(0, art.lines.length - diagramHeight);
-		this.scrollStep = Math.max(1, Math.floor(diagramHeight / 2));
-		this.scroll = Math.min(this.scrollLimit, this.scroll);
-		const visibleLines = art.lines.slice(this.scroll, this.scroll + diagramHeight);
-		const rows = this.scrollLimit
-			? ` · rows ${this.scroll + 1}–${this.scroll + visibleLines.length}/${art.lines.length}`
-			: "";
-		const columns = this.panLimit ? ` · cols ${this.pan + 1}–${this.pan + width}/${art.width}` : "";
-		return [
-			muted(`${title}${rows}${columns}${presence} · ${relation}`),
-			...visibleLines.map((line) =>
-				this.pan || visibleWidth(line) > width ? sliceByColumn(line, this.pan, width, true) : line,
-			),
-		];
-	}
-
-	private recordPosture(row: InspectorRow): RecordPostureSummary | undefined {
-		return row.ref && this.posture?.get(`${row.ref.kind}:${row.ref.id}`);
-	}
-
 	private detailLines(row: InspectorRow, width: number): string[] {
 		const firstId = row.evidenceIds?.[0];
 		const first = firstId === undefined ? undefined : this.evidence.get(firstId);
 		const extra = (row.evidenceIds?.length ?? 0) - 1;
-		const lastCheck =
-			first && !this.savedSnapshotFocus ? `; last check: ${this.evidenceFreshness.get(first.id) ?? "unknown"}` : "";
+		const lastCheck = first ? `; last check: ${this.evidenceFreshness.get(first.id) ?? "unknown"}` : "";
 		const evidenceText = first
 			? `Evidence (${first.provenance.kind}${lastCheck}${extra > 0 ? `; +${extra}` : ""}): ${terminalText(first.summary)}`
 			: row.ref
 				? "Evidence: none recorded"
 				: "";
 		const detail = row.ref ? `${row.ref.kind} ${terminalText(row.ref.id)} · ${row.detail ?? ""}` : (row.detail ?? "");
-		const posture = this.view !== "Decisions" ? this.recordPosture(row) : undefined;
+		const posture = this.view !== "Decisions" ? recordPosture(row, this.posture) : undefined;
 		const review = posture?.latestContest
 			? `Open contest: ${terminalText(posture.latestContest.raisedBy)} · ${terminalText(posture.latestContest.concern)}`
 			: posture?.latestDecision
 				? `Decision [${posture.latestDecision.outcome}]: ${terminalText(posture.latestDecision.decidedBy)} · ${terminalText(posture.latestDecision.rationale)}`
-				: this.view !== "Decisions" && row.ref && !this.posture && !this.savedSnapshotFocus
+				: this.view !== "Decisions" && row.ref && !this.posture
 					? "Review summary unavailable"
 					: "";
-		const wrapWidth = Math.max(1, width);
-		return [
-			...(row.rankDetail ? wrapTextWithAnsi(row.rankDetail, wrapWidth).slice(0, 2) : []),
-			...(review ? wrapTextWithAnsi(review, wrapWidth).slice(0, 2) : []),
-			...(detail ? wrapTextWithAnsi(detail, wrapWidth).slice(0, 2) : []),
-			...(evidenceText ? wrapTextWithAnsi(evidenceText, wrapWidth).slice(0, 2) : []),
-		].map((line) => this.theme.fg("muted", line));
-	}
-
-	private displayedRows(): readonly InspectorRow[] {
-		const current = this.rows[this.selection]?.ref;
-		const { egoFlowIds, selectableIds, componentId } = this.contextual?.result ?? {
-			egoFlowIds: undefined,
-			selectableIds: [],
-			componentId: undefined,
-		};
-		const flowIds = egoFlowIds ?? selectableIds;
-		if (this.view !== "DFD" || this.diagramMode !== "Ego" || !componentId || current?.kind !== "data-flow") {
-			return this.rows;
-		}
-		if (!flowIds.includes(current.id)) return this.rows;
-		const byId = new Map(
-			this.rows.flatMap((row) => (row.ref?.kind === "data-flow" ? [[row.ref.id, row] as const] : [])),
-		);
-		return flowIds.flatMap((id) => {
-			const row = byId.get(id);
-			return row ? [row] : [];
-		});
-	}
-
-	private moveSelection(delta: number): void {
-		const rows = this.displayedRows();
-		const current = this.rows[this.selection];
-		const at = current ? rows.indexOf(current) : -1;
-		const next = Math.min(rows.length - 1, Math.max(0, at + delta));
-		if (next >= 0) this.select(this.rows.indexOf(rows[next]));
+		return [row.rankDetail, review, detail, evidenceText]
+			.flatMap((text) => (text ? wrapTextWithAnsi(text, Math.max(1, width)).slice(0, 2) : []))
+			.map((line) => this.theme.fg("muted", line));
 	}
 
 	private select(index: number): void {
@@ -1627,12 +1289,10 @@ class ThreatModelInspector implements Component {
 		const row = this.rows[this.selection];
 		this.setFocus(this.focus.scopeId, row.stage ?? views[this.view].stage, row.ref);
 		if (this.search || this.facet !== "All") this.unfilteredFocus = rowIdentity(row);
-		this.showRelatedShard(row);
 	}
 
 	private setFocus(scopeId: string, stage: StageId, record?: ModelRecordRef): void {
-		const snapshotId = this.savedSnapshotFocus?.snapshotId;
-		this.focus = { scopeId, stage, ...(record && { record }), ...(snapshotId && { snapshotId }) };
+		this.focus = { scopeId, stage, ...(record && { record }) };
 	}
 
 	private openView(view: View): void {
@@ -1648,18 +1308,14 @@ class ThreatModelInspector implements Component {
 		this.search = "";
 		this.unfilteredFocus = undefined;
 		this.diagramMode = this.defaultDiagramMode();
-		this.egoComponentId = undefined;
 		this.contextual = undefined;
-		this.shards = undefined;
-		this.diagrams.clear();
-		this.changeShard(0);
 	}
 
 	private openScope(scopeId: string, record?: ModelRecordRef): void {
 		this.openRecord(scopeId, this.view, record);
 	}
 
-	private openRecord(scopeId: string, view: View, record?: ModelRecordRef, selection?: RowIdentity): void {
+	private openRecord(scopeId: string, view: View, record?: ModelRecordRef): void {
 		if (scopeId !== this.context.scope.id) {
 			this.context = getScopeContext(this.workspace, scopeId);
 			this.refreshScopeSummaries();
@@ -1667,7 +1323,7 @@ class ThreatModelInspector implements Component {
 		this.view = view;
 		this.setFocus(scopeId, views[view].stage, record);
 		this.resetViewControls();
-		this.refreshRows(selection);
+		this.refreshRows();
 	}
 
 	private refreshScopeSummaries(): void {
@@ -1687,7 +1343,6 @@ class ThreatModelInspector implements Component {
 		} catch {
 			// A query budget failure is not evidence of an uncontested scope.
 		}
-		if (this.savedSnapshotFocus) return;
 		try {
 			this.coverage = summarizeScopeCoverage(this.workspace, scopeId, this.queryContext);
 		} catch {
@@ -1711,12 +1366,14 @@ class ThreatModelInspector implements Component {
 
 	private facetNotice(): string {
 		if (this.facet === "Now" && (this.view === "Triage" || this.view === "Mitigations") && !this.liveRanks) {
-			return this.savedSnapshotFocus ? " (recorded in snapshot)" : " (live rank unavailable)";
+			return " (live rank unavailable)";
 		}
-		if (this.facet === "Stale" && (this.savedSnapshotFocus || this.queryContext.evidenceFreshness === undefined)) {
+		if (this.facet === "Stale" && this.queryContext.evidenceFreshness === undefined) {
 			return " (no live evidence check)";
 		}
-		if (this.facet === "Contested" && !this.posture) return " (review summary unavailable)";
+		if ((this.facet === "Contested" || reviewFacetNames.has(this.facet)) && !this.posture) {
+			return " (review summary unavailable)";
+		}
 		return "";
 	}
 
@@ -1729,14 +1386,63 @@ class ThreatModelInspector implements Component {
 			case "Now":
 				return row.now === true;
 			case "Unknown":
-				return row.unknown === true || row.evidenceIds?.length === 0;
+				return isUnknown(row);
 			case "Contested":
 				return this.view === "Decisions"
 					? row.contestId !== undefined && this.openContestIds?.has(row.contestId) === true
-					: (row.openContestCount ?? this.recordPosture(row)?.openContestCount ?? 0) > 0;
+					: openContestCount(row, this.posture) > 0;
 			case "Stale":
-				return row.evidenceIds?.some((id) => this.evidenceFreshness.get(id) === "stale") === true;
+				return hasStaleEvidence(row, this.evidenceFreshness);
+			case "Needs review": {
+				const status = this.reviewStatus(row);
+				return status !== undefined && needsReview.has(status);
+			}
+			case "Draft":
+			case "Revision requested":
+			case "Accepted":
+			case "Rejected":
+			case "Deferred":
+			case "Edited": {
+				const status = this.reviewStatus(row);
+				return status !== undefined && reviewLabels[status] === this.facet;
+			}
 		}
+	}
+
+	// Same rules as the exported report: an open contest comes first, then the latest decision.
+	private reviewStatus(row: InspectorRow): ReviewStatus | undefined {
+		if (!row.ref || !this.posture) return undefined;
+		if (openContestCount(row, this.posture) > 0) return "contested";
+		const decision = recordPosture(row, this.posture)?.latestDecision;
+		switch (decision?.outcome) {
+			case "accept":
+				return "accepted";
+			case "reject":
+				return "rejected";
+			case "defer":
+				return "deferred";
+			case "revise":
+				return this.overrideDecisionIds().has(decision.id) ? "edited" : "revision-requested";
+			case undefined:
+				return "draft";
+		}
+	}
+
+	private reviewLabel(row: InspectorRow): string {
+		const status = this.reviewStatus(row);
+		return status ? reviewLabels[status] : "Review summary unavailable";
+	}
+
+	/** The open contest the resolve binding acts on: the selected contest row, or the record's latest open contest. */
+	private openContestOf(row: InspectorRow): string | undefined {
+		if (this.view !== "Decisions") return recordPosture(row, this.posture)?.latestContest?.id;
+		return row.contestId !== undefined && this.openContestIds?.has(row.contestId) ? row.contestId : undefined;
+	}
+
+	/** Re-filter after a search or facet change, restoring the unfiltered selection when no filter remains. */
+	private reapplyFilters(): void {
+		const currentIdentity = rowIdentity(this.rows[this.selection]) ?? this.focus.record;
+		this.applyFilters(this.facet === "All" && !this.search ? this.unfilteredFocus : currentIdentity);
 	}
 
 	private rememberUnfilteredFocus(): void {
@@ -1746,18 +1452,14 @@ class ThreatModelInspector implements Component {
 	}
 
 	private refreshRows(selection?: RowIdentity): void {
-		if (
-			(this.view === "Triage" || this.view === "Mitigations") &&
-			!this.savedSnapshotFocus &&
-			this.liveRanks === undefined
-		) {
+		if ((this.view === "Triage" || this.view === "Mitigations") && this.liveRanks === undefined) {
 			this.liveRanks = this.readLiveRanks();
 		}
 		this.unfilteredRows = modelRows(
 			this.workspace,
 			this.context,
 			this.view,
-			this.savedSnapshotFocus ? undefined : this.liveRanks,
+			this.liveRanks,
 			this.posture,
 			this.evidenceFreshness,
 		);
@@ -1785,10 +1487,6 @@ class ThreatModelInspector implements Component {
 		});
 		this.diagramFlowIds = new Set(this.rows.flatMap(({ ref }) => (ref?.kind === "data-flow" ? [ref.id] : [])));
 		this.contextual = undefined;
-		this.egoComponentId = undefined;
-		this.shards = undefined;
-		this.diagrams.clear();
-		this.changeShard(0);
 		this.detailVisible = false;
 		const previousIdentity = rowIdentity(previousRow);
 		const previousIndex =
@@ -1808,6 +1506,5 @@ class ThreatModelInspector implements Component {
 		if (this.view !== "Triage" || selected) {
 			this.setFocus(this.focus.scopeId, row?.stage ?? views[this.view].stage, row?.ref);
 		}
-		this.showRelatedShard(row);
 	}
 }

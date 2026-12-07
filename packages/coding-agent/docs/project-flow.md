@@ -1,129 +1,55 @@
 # Project flow
 
-Pi has two project-flow views:
+`/flow` opens a native terminal screen with a component diagram of the project in Pi's working directory. It shows one of two sources:
 
-- A native terminal screen (`/flow`, `/flow static`, `/flow full`) that runs the [CodeBoarding](https://github.com/CodeBoarding/CodeBoarding) engine and displays its component hierarchy, architectural relationships, calls, and source references.
-- A lightweight built-in scanner (`pi flow`, `/flow quick`, `/flow web`) that needs no model, Python, or external engine. See [Quick scanner and browser view](#quick-scanner-and-browser-view).
-
-The project is the directory where you launch Pi.
-
-## Install from a source checkout
-
-Use Node.js 24, Git, and [uv](https://docs.astral.sh/uv/getting-started/installation/). The setup script asks uv to install Python 3.12 when necessary and installs CodeBoarding's frozen dependency lock. The source launcher below is intended for macOS, Linux, or WSL. From the root of a checkout of this repository:
-
-```bash
-npm ci --ignore-scripts
-npm run hydrate:model-data
-python3 tools/codeboarding/setup.py
-```
-
-The setup script downloads the unmodified CodeBoarding repository at commit `b5341f2e2af2dd951a5bbe87cccee4c48eaf8bf8` (version 0.15.6) into `~/.pi/agent/codeboarding/upstream`. It retains the upstream license and source. Pi adds a subprocess runner, a small bridge for the static mode, an importer for the upstream JSON format, and the native screen.
-
-After updating the checkout, rerun the installation commands above. A full monorepo build is not required for the source launcher. The quick scanner and `pi flow` do not need `tools/codeboarding/setup.py`.
-
-## Run it in your repository
-
-```bash
-cd /path/to/your/repository
-/path/to/pi-mono/pi-test.sh
-```
-
-Then enter one of these commands inside Pi:
-
-| Command | Analysis |
+| Command | Source |
 | --- | --- |
-| `/flow` | The saved result: the last private CodeBoarding analysis, a repository-committed `.codeboarding/analysis.json` (trusted projects only), or else the quick scanner. Never starts a run. |
-| `/flow static` | Runs CodeBoarding's source analysis, language servers, and deterministic clustering. No model or API key is required. |
-| `/flow full` | Runs CodeBoarding's full architecture analysis. Sends source to the configured model provider. |
-| `/flow quick` | The built-in I/O-pattern scanner described below. No model, API key, or CodeBoarding install is required. |
+| `/flow` | The project's committed `.codeboarding/analysis.json`, after you confirm loading it. Without that file, or if you decline, the quick scanner. |
+| `/flow quick` | The quick scanner. Never reads `.codeboarding/analysis.json`. |
 
-`/flow static` and `/flow full` start analysis tools in the project, so they require a trusted project and ask for confirmation first. Language servers may run the project's build scripts (for example Gradle under jdtls, Rust build scripts and proc macros, or `go list`), and `/flow full` sends source to the model provider. In print, JSON, and RPC sessions they refuse to run. Runs stop after `PI_CODEBOARDING_TIMEOUT_MS` (default 30 minutes).
+Start Pi with `--flow` to run `/flow` when an interactive session starts. Print, JSON, and RPC sessions never open the screen. `--no-data-flow` disables the command and the flag.
 
-The analysis process gets a scrubbed environment: python-dotenv is disabled, proxy and CA variables pass through, and inherited endpoint overrides such as `*_BASE_URL`, `*_API_BASE`, `*_ENDPOINT`, and `*_HOST` are dropped unless their names are listed in `PI_CODEBOARDING_ENDPOINTS` (comma-separated).
+Pi does not run CodeBoarding or any other analysis tool. Neither source executes, imports, or builds project code, and neither needs a model or API key.
 
-`/flow static` is the quickest way to verify the installation without model credentials. The first run may download upstream tools and the language servers required by the project. The screen shows progress while analysis runs; Escape cancels and returns to Pi. Failures remain visible, and Enter retries.
+## A committed CodeBoarding analysis
 
-For full architecture analysis, configure a provider using CodeBoarding's own `~/.codeboarding/config.toml` or supported environment variables. Follow the [upstream configuration documentation](https://github.com/CodeBoarding/CodeBoarding/tree/b5341f2e2af2dd951a5bbe87cccee4c48eaf8bf8). Pi's own agent login is separate from CodeBoarding's model configuration. The full mode uses your chosen provider to analyze source and may incur model costs.
+[CodeBoarding](https://github.com/CodeBoarding/CodeBoarding) writes its results as a versioned JSON document (`format_version` `v1`). When the project contains `.codeboarding/analysis.json`, `/flow` asks before loading it:
 
-To open the saved result at startup, without starting a run:
+- The file is repository content. Its component names, descriptions, and relationships are claims by whoever generated or committed it, and the screen displays source lines from the project files it cites.
+- Pi asks once per project per session. Declining shows the quick scan and asks again next time.
+- A symlinked file or `.codeboarding` directory is ignored, so the analysis always comes from inside the project.
+
+The importer validates the document against the v1 format and fails closed on unknown versions, inconsistent component or method ownership, and broken edge citations. It reads at most 32 MiB of JSON, 1,000 components, 100,000 methods, and 32 levels of nesting. For source evidence it reads at most 512 KiB per file and 32 MiB in total, skips paths outside the project, symlinks, `.git`, and secret-named files (such as `.env` or `id_rsa`), and compares each file with CodeBoarding's content hash. A changed file's snippets are hidden and reported as stale instead of showing an old line as current evidence.
+
+### Generate an analysis yourself
+
+Pi was tested against CodeBoarding at commit [`b5341f2e2af2dd951a5bbe87cccee4c48eaf8bf8`](https://github.com/CodeBoarding/CodeBoarding/tree/b5341f2e2af2dd951a5bbe87cccee4c48eaf8bf8) (version 0.15.6). Install it and configure a model provider as its README describes. Its full analysis starts language servers in the project, which can run the project's build scripts, and sends source to the configured provider. Only run it on code you trust.
+
+At that commit, this invocation writes `analysis.json` into the output directory:
 
 ```bash
-cd /path/to/your/repository
-/path/to/pi-mono/pi-test.sh --flow
+python -I -m codeboarding_cli.main full --local /path/to/repository --output-dir /path/to/output --force
 ```
 
-The launcher preserves the current working directory. You do not need to copy this extension into each target repository. In a running session, `/flow` uses that session's working directory.
+Copy the result to `/path/to/repository/.codeboarding/analysis.json`, then enter `/flow` in Pi. Regenerate it after changing source files.
 
-## Navigate the native screen
+## Navigate the screen
 
-The screen starts at **Project overview**. Its backend label identifies CodeBoarding and whether the analysis is architecture or static.
+The screen starts at **Project overview**. Its header names the source: CodeBoarding analysis or quick source scan.
 
 - **Components:** select a component to inspect its neighborhood and source references. Enter expands a component that has children. The overview entry returns to the containing scope.
-- **Connections:** inspect the original relationships, call-site evidence, definitions, and descriptions. The screen distinguishes detected calls from inferred relationships.
-- **Actions:** rescan the current directory, toggle dependency visibility where applicable, or return to Pi.
+- **Connections:** inspect each relationship with its call sites, definitions, or source evidence. Detected calls are labeled separately from inferred relationships.
+- **Actions:** analyze the project again, toggle import dependencies, or return to Pi.
 
-Tab changes views; up/down selects; Enter inspects or activates; PageUp/PageDown scrolls; left/right pans wide diagrams; Escape returns to the agent. These use Pi's configurable keybindings. The screen resizes with the terminal. Large diagrams show their display limits, while the component and connection lists retain the imported graph.
+Tab changes views; up/down selects; Enter inspects or activates; PageUp/PageDown scrolls; left/right pans wide diagrams; Escape returns to the agent. These use Pi's configurable keybindings. Large diagrams show their display limits, while the component and connection lists keep the whole graph. Leaving the session closes the screen and cancels a running scan.
 
-Print, JSON, and RPC sessions do not automatically open the native screen. Leaving or reloading an interactive session closes its flow resources. `/flow close` also closes them.
+Arrows are static views, not runtime traces. They do not prove value propagation, execution, or taint flow.
 
-## What comes from CodeBoarding
+## Quick scanner
 
-Full mode invokes upstream directly:
+The quick scanner is a bounded, local, static pass over TypeScript, JavaScript, Python, and Rust source. It records recognizable I/O call sites (files, console, environment, subprocesses, HTTP clients and servers, databases, message queues, and cloud SDKs) and import dependencies between components.
 
-```text
-python -I -m codeboarding_cli.main full --local PROJECT --output-dir PRIVATE_RUN --force
-```
-
-Static mode imports upstream `StaticAnalyzer`, `ClusteringService`, `ScopeAssembler`, relation builders, and the canonical `analysis.json` writer and reader. It uses upstream file clustering if an entire small package otherwise collapses into one component. The bridge does not implement a replacement parser, call resolver, or architecture model.
-
-Pi imports CodeBoarding's versioned JSON, retaining nested components, method edges, source positions, and inference labels. Source hashes are checked before displaying saved snippets. A stale source reference is hidden and reported instead of presenting an old line as current evidence.
-
-See [the integration README](../../../tools/codeboarding/README.md) for the source pin, engine details, and runtime overrides.
-
-## Saved results and rescanning
-
-Pi stores successful analysis JSON under `~/.pi/agent/cache/project-flow`, keyed by the real project path and analysis mode. Reopening the screen reuses that result. Default architecture mode can also open a project's existing `.codeboarding/analysis.json`. The UI warns when it loads a saved result.
-
-Use **Actions → Rescan** after changing source files. Rescan invokes the selected engine again. Each run uses a fresh private output directory, and the static bridge disables upstream pickle-cache loading. Pi does not unpickle caches supplied by a target repository. The original project's source files are not rewritten by this integration.
-
-Set `PI_CODING_AGENT_DIR` to relocate Pi's runtime and cache. An existing pinned installation can be selected with `PI_CODEBOARDING_PYTHON=/absolute/path/to/.venv/bin/python`.
-
-## Coverage and limits
-
-You can launch Pi in an arbitrary local repository. Diagram quality and static coverage depend on CodeBoarding's supported languages, available language servers, project configuration, and model configuration. An unsupported language or unresolved dynamic call is a limitation to report, not evidence that the relationship does not exist. No tool can guarantee a complete data-flow diagram for every repository.
-
-The diagrams are architecture and static call views. Arrows do not prove end-to-end value propagation, runtime execution, or taint flow. Full-mode descriptions and inferred architectural relationships require review. Static mode resolves source relationships without a language model; it does not give the same semantic descriptions as full mode.
-
-The adapter bounds document and source reads, excludes source references outside the project, omits secret-named files from displayed evidence, and reports missing or stale references. Upstream analysis has its own language/tool configuration and source-selection behavior. The display filters are not a replacement for controlling what source you send to a model provider.
-
-## Quick scanner and browser view
-
-The quick scanner is a bounded, local, static pass over TypeScript, JavaScript, Python, and Rust source. It records recognizable I/O call sites (files, console, environment, subprocesses, HTTP clients and servers, SQLite) and import dependencies between components. It powers `/flow quick`, `/flow web`, and `pi flow`.
-
-### `pi flow`
-
-```bash
-cd /path/to/your/repository
-pi flow [--port N] [--no-open]
-```
-
-`pi flow` scans the current directory, serves the diagram on a loopback-only URL with an unguessable path, and opens it in your browser. It does not create a model session and needs no API key. Ctrl+C stops it.
-
-| Flag | Effect |
-| --- | --- |
-| `--port N` | Listen on `127.0.0.1:N`. `0` (the default) selects an available port. |
-| `--no-open` | Print the URL without launching a browser. |
-| `--help`, `-h` | Show usage. |
-
-`flow` is a subcommand only when it is the first argument, like `pi install` or `pi mcp`. `pi --verbose flow` is a prompt. To send the word "flow" itself as a prompt, use `pi -- flow` or `pi -p flow`.
-
-Inside an interactive session, `/flow web` starts the same browser view and `/flow close` stops it. Closing the view, or leaving the session, cancels a rescan that is still running.
-
-The browser view's **Export** menu downloads the graph as JSON or as a Mermaid `flowchart`. Mermaid labels use Mermaid entity codes such as `#34;` for special characters.
-
-### What the scanner never does
-
-The scanner reads files; it never executes, imports, or builds project code, and it never runs Git. Branch and commit are read as plain text from the repository's `.git` directory (`HEAD`, loose refs, `packed-refs`, and a worktree's `.git` file), so repository configuration such as hooks or `core.fsmonitor` is not triggered. It makes no network requests. Rescans only read the current files again.
+The scanner reads files; it never runs Git. Branch and commit are read as plain text from the repository's `.git` directory (`HEAD`, loose refs, `packed-refs`, and a worktree's `.git` file), so repository configuration such as hooks or `core.fsmonitor` is not triggered. It makes no network requests.
 
 ### Limits
 
@@ -147,8 +73,29 @@ The traversal is depth-first in sorted name order, and limits are applied in tha
 
 Hard-linked files are read like other regular files: their path stays inside the project, and each file is opened without following symlinks and checked against its path before reading.
 
-Relationships are heuristics, not a runtime trace or taint analysis. Server routes are inferred from known server modules (such as `node:http`, Express, Fastify, Flask, FastAPI, Axum) and app or router receivers; SQLite activity from database modules and receivers.
+### What it recognizes
+
+The scanner classifies a call by the module its first name comes from, not by the name alone:
+
+- **Imports.** Each file gets a table of the local names its imports bind: ES imports (default, named, namespace, and `as` aliases), CommonJS `require` with destructuring or a member (`require("fs").promises`), `import("x")` with a literal specifier, Python `import x as y` and `from x import a as b` (including parenthesized lists), and Rust `use` trees with groups, `self`, and `as`. With `import { readFile as rf } from "node:fs/promises"`, `rf()` is a file read; a local function named `open` is not. Rust paths such as `reqwest::get` or `std::fs::write` are recognized without a `use`.
+- **Client objects.** A name assigned from a known module's constructor or factory becomes a client of that module's kind: `const pool = new Pool()`, `createClient()`, `axios.create()`, `s3 = boto3.client("s3")`, `redis.Redis()`, `let client = Client::new()`. So do `this.x` and `self.x` fields, Python `with ... as` targets, and names annotated with a client type (`db: Session`, `pool: Pool`). Clients returned by a client method such as `conn.cursor()` or `db.collection("orders")` are tracked too. Calls on a client count as I/O; connection management such as `on`, `close`, or `commit` does not.
+- **Clients from other project files.** A call on a name imported from a project file (relative, workspace package, Python module, or Rust `crate::` path) counts when that file binds the name to a client: `export const db = new Pool()`, `export default new PrismaClient()`, or `cache = redis.Redis()` at the top of a Python module. Only clients created in that file are followed, one import deep.
+
+The module catalog is a data table in `src/flow/catalog.ts`:
+
+| Kind | Modules |
+| --- | --- |
+| Databases | `pg`, `pg-promise`, `mysql`, `mysql2`, `mariadb`, `mssql`, `mongodb`, `mongoose`, `redis`, `ioredis`, `@prisma/client`, `knex`, `sequelize`, `typeorm`, `drizzle-orm`, `@libsql/client`, `@neondatabase/serverless`, `@planetscale/database`, `@supabase/supabase-js`; Python `psycopg2`, `psycopg`, `psycopg_pool`, `asyncpg`, `pymysql`, `MySQLdb`, `mysql.connector`, `sqlalchemy`, `pymongo`, `motor`, `redis`, `django.db`; Rust `sqlx`, `diesel`, `tokio_postgres`, `postgres`, `redis`, `mongodb` |
+| SQLite (local database) | `better-sqlite3`, `sqlite3`, `sqlite`; Python `sqlite3`, `aiosqlite`; Rust `rusqlite` |
+| HTTP clients | `fetch`, `node:http`/`https`/`http2`/`net`, `undici`, `node-fetch`, `cross-fetch`, `isomorphic-fetch`, `axios`, `got`, `ky`, `superagent`, `ws`; Python `requests`, `httpx`, `aiohttp`, `urllib.request`, `urllib3`, `http.client`; Rust `reqwest`, `ureq`, `hyper`, `std::net`/`tokio::net` streams |
+| Queues and cloud SDKs | `aws-sdk`, `@aws-sdk/client-*`, `@aws-sdk/lib-dynamodb`, `@google-cloud/*`, `@azure/*`, `openai`, `@anthropic-ai/sdk`, `kafkajs`, `amqplib`, `bullmq`, `bull`, `nats`, `mqtt`; Python `boto3`, `google.cloud`, `azure`, `openai`, `anthropic`, `kafka`, `confluent_kafka`, `pika`, `celery`; Rust `aws_sdk_*`, `lapin` |
+| Servers | `node:http`/`https`/`http2`/`net`, `express`, `fastify`, `koa`, `@koa/router`, `koa-router`, `hono`, `@hono/node-server`, `@hapi/hapi`, `restify`, `polka`, `elysia`, `h3`, `@nestjs/core`, `ws`; Python `flask`, `fastapi`, `starlette`, `sanic`, `aiohttp.web`, `django.urls`; Rust `axum`, `actix_web`, `warp`, `hyper`, `std::net`/`tokio::net` listeners |
+| Files and processes | `fs`, `fs/promises`, `fs-extra`, `graceful-fs`, `child_process`, `execa`, `cross-spawn`; Python `os`, `shutil`, `subprocess`, `asyncio` subprocesses; Rust `std::fs`, `tokio::fs`, `async_std::fs`, `std::process`, `tokio::process` |
+
+Next.js API routes (default exports under `pages/api/` and `GET`/`POST`/... exports of `app/**/route.*`) and Django model managers (`Order.objects.filter(...)`) are recognized by convention. Database calls write when a string literal on the call's lines holds a writing SQL statement (`INSERT INTO`, `UPDATE ... SET`, `DELETE FROM`, DDL) or a method name says so (`insert`, `update`, `delete`, `set`, `save`, ...); other data calls read. Queue calls publish (`send`, `publish`, `add`) or consume (`consume`, `subscribe`, `poll`). Databases other than SQLite appear as **Databases**, queues as **Message queues**, and cloud SDKs under **HTTP / APIs**.
+
+Relationships follow imports within the project but remain heuristics, not a taint analysis. Names are tracked per file without scopes, so a reused name can pick up an unrelated assignment. Clients passed as arguments, returned from functions, or created by libraries outside the catalog are missed, as are dynamic dispatch and computed member names. Server routes are also inferred from app or router receivers in files that import a known server module, and SQLite activity from SQL text beside SQLite imports.
 
 ## Included example
 
-The dependency-free Orders service in `examples/flow-orders` is available for trying both views. From its directory, run `../../pi-test.sh`, then `/flow static` for CodeBoarding or `/flow quick` for the quick scanner, or run `pi flow` from that directory for the browser view. Analysis does not start the Orders service.
+The dependency-free Orders service in `examples/flow-orders` is available for trying the screen. From its directory, run `../../pi-test.sh --flow`. Analysis does not start the Orders service.

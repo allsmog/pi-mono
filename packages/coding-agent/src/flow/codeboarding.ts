@@ -8,10 +8,6 @@ import { Compile } from "typebox/compile";
 import { readGitMetadata } from "./git-metadata.ts";
 import type { FlowEdge, FlowEvidence, FlowFile, FlowGraph, FlowNode } from "./types.ts";
 
-export interface CodeboardingImportOptions {
-	mode?: "architecture" | "static";
-}
-
 const MAX_DOCUMENT_BYTES = 32 * 1024 * 1024;
 const MAX_SOURCE_BYTES = 32 * 1024 * 1024;
 const MAX_SOURCE_FILE_BYTES = 512 * 1024;
@@ -101,12 +97,16 @@ interface Source {
 	lines: string[];
 	fresh: boolean;
 }
+interface PairSummary {
+	pairs: Set<string>;
+	count: number;
+	evidence: FlowEvidence[];
+}
 
-/** Load the genuine CodeBoarding v1 artifact, normally written by its local CLI. */
+/** Load a CodeBoarding v1 `analysis.json`, as written by the upstream CLI. */
 export async function loadCodeboardingAnalysis(
 	root: string,
 	path = join(root, ".codeboarding", "analysis.json"),
-	options: CodeboardingImportOptions = {},
 ): Promise<FlowGraph> {
 	const absolute = resolve(path);
 	const document = await readBoundedFile(absolute, MAX_DOCUMENT_BYTES);
@@ -118,17 +118,13 @@ export async function loadCodeboardingAnalysis(
 	} catch {
 		throw new Error("CodeBoarding analysis is not valid JSON.");
 	}
-	const graph = await importCodeboardingAnalysis(root, data, options);
+	const graph = await importCodeboardingAnalysis(root, data);
 	if (graph.analysis) graph.analysis.sourcePath = absolute;
 	return graph;
 }
 
 /** Validate an upstream document and retain its hierarchy, calls, inferred flows, and local source evidence. */
-export async function importCodeboardingAnalysis(
-	root: string,
-	data: unknown,
-	options: CodeboardingImportOptions = {},
-): Promise<FlowGraph> {
+export async function importCodeboardingAnalysis(root: string, data: unknown): Promise<FlowGraph> {
 	const startedAt = performance.now();
 	// CodeBoarding JSON is an external trust boundary. Unknown versions fail instead of being partly interpreted.
 	if (!validateDocument.Check(data)) {
@@ -280,53 +276,58 @@ export async function importCodeboardingAnalysis(
 			hold(key, row);
 		}
 	}
+	// Many relations can share one component pair; summarizing its method edges once keeps the import linear.
+	const summaries = new Map<string, PairSummary>();
+	const summarize = (key: string): PairSummary => {
+		const cached = summaries.get(key);
+		if (cached) return cached;
+		const rows = held.get(key) ?? [];
+		const summary: PairSummary = { pairs: new Set(), count: 0, evidence: [] };
+		const { evidence } = summary;
+		for (const row of rows) {
+			summary.pairs.add(JSON.stringify(row.slice(0, 2)));
+			const sourceMethod = methods.get(row[0]);
+			const targetMethod = methods.get(row[1]);
+			if (!sourceMethod || !targetMethod) continue;
+			summary.count += Math.max(1, row[2].length);
+			const source = sources.get(sourceMethod.file);
+			for (const site of row[2]) {
+				if (evidence.length >= MAX_EVIDENCE) break;
+				if (evidence.some((entry) => entry.file === source?.path && entry.line === site[0])) continue;
+				const item = sourceEvidence(source, site[0], "call", `${sourceMethod.name} → ${targetMethod.name}`);
+				if (item) evidence.push(item);
+			}
+			if (!row[2].length && evidence.length < MAX_EVIDENCE) {
+				const item = sourceEvidence(source, sourceMethod.start, "definition", sourceMethod.name, sourceMethod.end);
+				if (item) evidence.push(item);
+			}
+		}
+		summaries.set(key, summary);
+		return summary;
+	};
 	const edges: FlowEdge[] = [];
 	for (const scope of scopes) {
 		for (const relation of scope.relations) {
 			if (!componentIndex.has(relation.src_id) || !componentIndex.has(relation.dst_id))
 				throw new Error("CodeBoarding relation cites an unknown component.");
-			const rows = held.get(JSON.stringify([scope.id, relation.src_id, relation.dst_id])) ?? [];
-			const pairs = new Set(rows.map((row) => JSON.stringify(row.slice(0, 2))));
+			const summary = summarize(JSON.stringify([scope.id, relation.src_id, relation.dst_id]));
 			for (const key of relation.key_edges) {
 				const pair = JSON.stringify(key.slice(0, 2));
 				if (!edgeRows.has(pair)) throw new Error("CodeBoarding relation cites an unknown key edge.");
-				if (!pairs.has(pair)) throw new Error("CodeBoarding relation cites a key edge outside its component pair.");
+				if (!summary.pairs.has(pair))
+					throw new Error("CodeBoarding relation cites a key edge outside its component pair.");
 			}
-			const evidence: FlowEvidence[] = [];
-			let count = 0;
-			for (const row of rows) {
-				const sourceMethod = methods.get(row[0]);
-				const targetMethod = methods.get(row[1]);
-				if (!sourceMethod || !targetMethod) continue;
-				count += Math.max(1, row[2].length);
-				const source = sources.get(sourceMethod.file);
-				for (const site of row[2]) {
-					if (evidence.length >= MAX_EVIDENCE) break;
-					if (evidence.some((entry) => entry.file === source?.path && entry.line === site[0])) continue;
-					const item = sourceEvidence(source, site[0], "call", `${sourceMethod.name} → ${targetMethod.name}`);
-					if (item) evidence.push(item);
-				}
-				if (!row[2].length && evidence.length < MAX_EVIDENCE) {
-					const item = sourceEvidence(
-						source,
-						sourceMethod.start,
-						"definition",
-						sourceMethod.name,
-						sourceMethod.end,
-					);
-					if (item) evidence.push(item);
-				}
-			}
+			const detected = relation.is_static && summary.pairs.size > 0;
 			edges.push({
 				id: `codeboarding:${JSON.stringify([scope.id, relation.src_id, relation.dst_id, edges.length])}`,
 				source: relation.src_id,
 				target: relation.dst_id,
 				label: clean(relation.relation),
-				kind: relation.is_static && rows.length ? "call" : "flow",
-				confidence: relation.is_static && rows.length ? "detected" : "inferred",
+				kind: detected ? "call" : "flow",
+				confidence: detected ? "detected" : "inferred",
 				description: clean(relation.evidence),
-				evidence,
-				count,
+				evidence: [...summary.evidence],
+				count: summary.count,
 			});
 		}
 	}
@@ -350,7 +351,7 @@ export async function importCodeboardingAnalysis(
 		version: 1,
 		analysis: {
 			engine: "codeboarding",
-			mode: options.mode ?? "architecture",
+			mode: "architecture",
 			generatedAt: clean(data.metadata.generated_at),
 			summary: clean(data.description),
 		},

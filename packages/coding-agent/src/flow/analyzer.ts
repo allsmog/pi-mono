@@ -3,15 +3,37 @@ import { createHash } from "node:crypto";
 import { type BigIntStats, constants, type Dirent } from "node:fs";
 import { lstat, open, opendir, realpath } from "node:fs/promises";
 import { basename, dirname, extname, join, posix, resolve } from "node:path";
-import { isWorkspaceSourceDirectory, isWorkspaceSourcePath } from "@earendil-works/pi-threat-model";
-import ignore, { type Ignore } from "ignore";
+import {
+	createGitIgnoreBudget,
+	type GitIgnoreBudget,
+	type GitIgnoreScope,
+	isGitIgnored,
+	withGitIgnoreFiles,
+} from "../threat-model/scope/gitignore.ts";
+import { createSecretRedactor } from "../threat-model/security/result-sanitizer.ts";
+import { isWorkspaceSourceDirectory, isWorkspaceSourcePath } from "../threat-model/security/tool-guard.ts";
+import { type ModuleCallLine, scanModuleCalls } from "./calls.ts";
+import type { CatalogLanguage, ClientKind } from "./catalog.ts";
 import { readGitMetadata } from "./git-metadata.ts";
+import {
+	extractImportBindings,
+	extractImportReferences,
+	type ImportBinding,
+	type ImportReference,
+	moduleName,
+} from "./imports.ts";
 import type { FlowEdge, FlowEvidence, FlowGraph, FlowNode } from "./types.ts";
 
-interface ImportReference {
-	specifier: string;
-	line: number;
-	evidenceText: string;
+/** An import reference and the project file it resolves to, if any. */
+interface ResolvedImport extends ImportReference {
+	target?: string;
+}
+
+/** The project export a call on an imported name depends on: it counts only if that export is a client of this kind. */
+interface ImportedClient {
+	target: string;
+	exportName: string;
+	client: ClientKind;
 }
 
 interface IoHit {
@@ -22,6 +44,7 @@ interface IoHit {
 	confidence: FlowEdge["confidence"];
 	count: number;
 	evidence: FlowEvidence[];
+	via?: ImportedClient;
 }
 
 interface SourceFile {
@@ -31,8 +54,18 @@ interface SourceFile {
 	isEntry: boolean;
 	group: string;
 	componentId: string;
-	imports: ImportReference[];
+	imports: ResolvedImport[];
 	ioHits: IoHit[];
+	/** Client objects bound to names in this file, which other files may import. */
+	clients: ReadonlyMap<string, ClientKind>;
+}
+
+/** Project paths and manifests that relative, workspace, Python and Rust module imports resolve against. */
+interface ImportIndex {
+	paths: ReadonlySet<string>;
+	firstFileByDir: ReadonlyMap<string, string>;
+	workspaces: readonly Manifest[];
+	manifestsByDir: readonly Manifest[];
 }
 
 interface SourceCandidate {
@@ -44,11 +77,6 @@ interface Manifest {
 	directory: string;
 	name?: string;
 	binPaths: string[];
-}
-
-interface IgnoreScope {
-	directory: string;
-	rules: Ignore;
 }
 
 interface QuickAnalysisOptions {
@@ -85,7 +113,9 @@ interface ScanState {
 	root: string;
 	io: ConcurrencyLimiter;
 	verifiedDirs: Set<string>;
+	ignoreBudget: GitIgnoreBudget;
 	candidates: SourceCandidate[];
+	importIndex?: ImportIndex;
 	files: SourceFile[];
 	manifests: Manifest[];
 	warnings: Set<string>;
@@ -241,25 +271,21 @@ const REGEX_PRECEDING_KEYWORDS = new Set([
 ]);
 const ROUTE_METHODS = "(?:get|post|put|patch|delete|options|head|all|route)";
 // Route registration on an app/router-like receiver, e.g. `app.get(`, `router.post(`, `@app.route(`.
+// Receiver patterns start at the `.` and look behind: starting at every word boundary of a long `a$a$...`
+// run would rescan the run from each boundary, which is quadratic in the line length.
 const ROUTE_RECEIVER_CALL = new RegExp(
-	`\\b(?:app|application|router|server|srv|api|routes?|fastify|blueprint|bp|web|[A-Za-z_$][\\w$]*(?:App|Router|Server|Api|API|Routes?))\\s*\\.\\s*${ROUTE_METHODS}\\s*\\(`,
+	`\\.(?<=\\b(?:app|application|router|server|srv|api|routes?|fastify|blueprint|bp|web|[A-Za-z_$][\\w$]*(?:App|Router|Server|Api|API|Routes?))\\s*\\.)\\s*${ROUTE_METHODS}\\s*\\(`,
 );
 const ROUTE_METHOD_CALL = new RegExp(`\\.\\s*${ROUTE_METHODS}\\s*\\(`);
 // Any receiver qualifies when the first argument is a literal URL path, e.g. `instance.get("/health", ...)`.
 const ROUTE_PATH_ARGUMENT = new RegExp(`\\.\\s*${ROUTE_METHODS}\\s*\\(\\s*["'\`]/`);
-// `.exec(` is also RegExp#exec, so it counts only on a database-like receiver or beside SQL text.
+// `.exec(` is also RegExp#exec, so it counts only on a database-like receiver or beside SQL text. Anchored at
+// the `.` like ROUTE_RECEIVER_CALL.
 const DATABASE_EXEC_CALL =
-	/\b(?:db|database|sqlite3?|conn|connection|con|cursor|cur|executor|sql|stmt|statement|tx|trx|transaction|pool|[A-Za-z_$][\w$]*(?:Db|DB|Database|Sqlite|SQLite|Conn|Connection|Cursor|Executor|Sql|SQL|Stmt|Statement|Transaction))\s*\.\s*exec\s*\(/;
+	/\.(?<=\b(?:db|database|sqlite3?|conn|connection|con|cursor|cur|executor|sql|stmt|statement|tx|trx|transaction|pool|[A-Za-z_$][\w$]*(?:Db|DB|Database|Sqlite|SQLite|Conn|Connection|Cursor|Executor|Sql|SQL|Stmt|Statement|Transaction))\s*\.)\s*exec\s*\(/;
 const SQL_STATEMENT = /\b(?:SELECT|INSERT|UPDATE|DELETE|CREATE|DROP|ALTER|REPLACE|PRAGMA|WITH)\b/;
-const QUOTED_SECRET_ASSIGNMENT =
-	/(["']?(?:[A-Za-z0-9_$-]*(?:api[_-]?key|access[_-]?key|secret(?:[_-]?key)?|private[_-]?key|signing[_-]?key|token|password|passwd|authorization|cookie|credential)[A-Za-z0-9_$-]*)["']?\s*[:=]\s*)(["'`])(?:\\.|(?!\2)[\s\S])*?\2/gi;
-const QUERY_SECRET_PARAM =
-	/([?&][a-z0-9_-]*(?:token|key|secret|password|passwd|auth|sig|signature|credential)=)[^&\s"'`#]+/gi;
-const BASIC_AUTH_URL = /(\b[a-z][a-z0-9+.-]*:\/\/)([^/\s"'`@]+@)/gi;
-const AUTH_SCHEME_VALUE = /\b((?:Bearer|Basic)\s+)[A-Za-z0-9._~+/=-]{6,}/gi;
-const PROVIDER_SECRET_TOKEN =
-	/\b(?:(?:sk-(?:ant-|proj-)?|gh[pousr]_|github_pat_|xox[baprs]-|glpat-|npm_|hf_|pypi-|(?:sk|pk|rk)_(?:live|test)_)[A-Za-z0-9_-]{12,}|(?:AKIA|ASIA)[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{20,})\b/g;
-const PRIVATE_KEY_HEADER = /-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY(?: BLOCK)?-----/gi;
+// Evidence snippets go to the model and the UI, so they pass Pi's shared linear-time secret redactor.
+const redactSecrets = createSecretRedactor();
 
 /** Analyze source beneath root without executing project code, Git, or contacting external services. */
 export async function analyzeProject(root: string, options: QuickAnalysisOptions = {}): Promise<FlowGraph> {
@@ -272,6 +298,7 @@ export async function analyzeProject(root: string, options: QuickAnalysisOptions
 		root: projectRoot,
 		io: createLimiter(IO_CONCURRENCY, options.signal),
 		verifiedDirs: new Set([projectRoot]),
+		ignoreBudget: createGitIgnoreBudget(),
 		candidates: [],
 		files: [],
 		manifests: [],
@@ -289,38 +316,22 @@ export async function analyzeProject(root: string, options: QuickAnalysisOptions
 	const metadataPromise = options.mode === "predigest" ? undefined : readGitMetadata(projectRoot);
 	// Traversal order alone decides which files fit the limits, so truncated scans are reproducible.
 	await walkDirectory("", [], startListing("", state), state);
+	// Imports resolve against every reserved candidate, so each file is analyzed completely when it is read.
+	state.importIndex = createImportIndex(
+		state.candidates.map((candidate) => candidate.path),
+		state.manifests,
+	);
 	await readSources(state);
 	reportSkippedFiles(state);
 	state.files.sort((left, right) => compareText(left.path, right.path));
 	state.manifests.sort((left, right) => compareText(left.directory, right.directory));
 	const nodes = groupComponents(state);
 	const edges = new Map<string, FlowEdge>();
-	const fileIndex = new Map<string, SourceFile>();
-	const firstFileByDir = new Map<string, SourceFile>();
-	for (const file of state.files) {
-		fileIndex.set(file.path, file);
-		let slash = file.path.indexOf("/");
-		while (slash !== -1) {
-			const prefix = file.path.slice(0, slash);
-			if (!firstFileByDir.has(prefix)) firstFileByDir.set(prefix, file);
-			slash = file.path.indexOf("/", slash + 1);
-		}
-	}
-	const workspaces = state.manifests
-		.filter((manifest) => manifest.name)
-		.sort(
-			(a, b) =>
-				(b.name?.length ?? 0) - (a.name?.length ?? 0) ||
-				compareText(a.name ?? "", b.name ?? "") ||
-				compareText(a.directory, b.directory),
-		);
-	const manifestsByDir = [...state.manifests].sort(
-		(a, b) => b.directory.length - a.directory.length || compareText(a.directory, b.directory),
-	);
+	const fileIndex = new Map(state.files.map((file) => [file.path, file]));
 	for (const file of state.files) {
 		options.signal?.throwIfAborted();
 		for (const reference of file.imports) {
-			const target = resolveImport(file, reference.specifier, fileIndex, firstFileByDir, workspaces, manifestsByDir);
+			const target = reference.target === undefined ? undefined : fileIndex.get(reference.target);
 			if (target && target.componentId !== file.componentId) {
 				addEdge(edges, file.componentId, target.componentId, "dependency", "Imports", "detected", {
 					file: file.path,
@@ -329,7 +340,7 @@ export async function analyzeProject(root: string, options: QuickAnalysisOptions
 				});
 			}
 		}
-		emitIoHits(file, nodes, edges);
+		emitIoHits(file, nodes, edges, fileIndex);
 	}
 	const metadata = (await metadataPromise) ?? { gitBranch: "Not inspected" };
 	options.signal?.throwIfAborted();
@@ -413,7 +424,7 @@ function startListing(directory: string, state: ScanState): Promise<DirectoryLis
 /** Depth-first traversal in sorted name order; only directory listings are prefetched in parallel. */
 async function walkDirectory(
 	directory: string,
-	inherited: IgnoreScope[],
+	inherited: readonly GitIgnoreScope[],
 	listing: Promise<DirectoryListing>,
 	state: ScanState,
 ): Promise<void> {
@@ -442,21 +453,21 @@ async function walkDirectory(
 		);
 	}
 
-	let scopes = inherited;
 	if (listed.ignoreError) {
 		state.warnings.add(`Could not read ignore rules in ${directory || "."}; built-in exclusions still apply.`);
 	}
-	const rules = ignore();
-	let addedRules = false;
+	const ignoreTexts: string[] = [];
 	for (const file of listed.ignoreFiles) {
 		if (!file) continue;
 		if (!addScannedBytes(state, file.bytes)) return;
-		if (hasIgnoreRules(file.content)) {
-			rules.add(file.content);
-			addedRules = true;
-		}
+		ignoreTexts.push(file.content);
 	}
-	if (addedRules) scopes = [...inherited, { directory, rules }];
+	const { scopes, truncated: ignoreTruncated } = withGitIgnoreFiles(inherited, directory, ignoreTexts);
+	if (ignoreTruncated) {
+		state.warnings.add(
+			"Some ignore rules were not applied: at most 512 rules per file, 2,048 rules along one path and 256 characters per rule are honored.",
+		);
+	}
 
 	const isPackageRoot =
 		directory === "" || listed.entries.some((entry) => entry.isFile() && MANIFEST_FILES.has(entry.name));
@@ -479,7 +490,13 @@ async function walkDirectory(
 		state.entries++;
 		const relativePath = directory ? `${directory}/${entry.name}` : entry.name;
 		if (!(isDirectory ? isWorkspaceSourceDirectory(relativePath) : isWorkspaceSourcePath(relativePath))) continue;
-		if (isIgnored(relativePath, isDirectory, scopes)) continue;
+		const ignored = isGitIgnored(relativePath, isDirectory, scopes, state.ignoreBudget);
+		if (ignored === "over-budget") {
+			state.stopped = true;
+			state.warnings.add("Ignore-rule evaluation limit reached. This overview is partial.");
+			break;
+		}
+		if (ignored === "ignored") continue;
 		if (isDirectory) {
 			subdirectories.push(relativePath);
 			continue;
@@ -544,7 +561,13 @@ async function readSource(candidate: SourceCandidate, state: ScanState): Promise
 		return {
 			status: "read",
 			bytes: read.bytes,
-			file: analyzeSourceFile(candidate.path, candidate.language, read.content, state.options.mode),
+			file: analyzeSourceFile(
+				candidate.path,
+				candidate.language,
+				read.content,
+				state.options.mode,
+				state.importIndex ?? createImportIndex([], []),
+			),
 		};
 	} catch (error) {
 		return { status: "skipped", reason: error instanceof SkippedFileError ? error.reason : "unreadable" };
@@ -564,13 +587,6 @@ function reportSkippedFiles(state: ScanState): void {
 		state.warnings.add(
 			`Could not safely read ${count("unreadable")}: not a regular file, changed while being read, or not readable at its project path.`,
 		);
-}
-
-function hasIgnoreRules(content: string): boolean {
-	for (const line of content.split(/\r?\n/)) {
-		if (line.trim().length > 0 && !line.startsWith("#")) return true;
-	}
-	return false;
 }
 
 async function listDirectory(directory: string, state: ScanState): Promise<DirectoryListing> {
@@ -613,17 +629,6 @@ async function listDirectory(directory: string, state: ScanState): Promise<Direc
 		state.options.signal?.throwIfAborted();
 		return { status: "unreadable" };
 	}
-}
-
-function isIgnored(path: string, directory: boolean, scopes: IgnoreScope[]): boolean {
-	let ignored = false;
-	for (const scope of scopes) {
-		const relativePath = scope.directory ? path.slice(scope.directory.length + 1) : path;
-		const result = scope.rules.test(`${relativePath}${directory ? "/" : ""}`);
-		if (result.ignored) ignored = true;
-		else if (result.unignored) ignored = false;
-	}
-	return ignored;
 }
 
 function isExcludedSource(name: string): boolean {
@@ -807,12 +812,43 @@ function analyzeSourceFile(
 	language: string,
 	content: string,
 	mode: QuickAnalysisOptions["mode"],
+	importIndex: ImportIndex,
 ): SourceFile {
 	const lines = content ? content.replace(/\r\n/g, "\n").replace(/\n$/, "").split("\n") : [];
 	const jsx = JSX_EXTENSIONS.has(extname(path));
 	const masked = maskNonCode(content, language, jsx);
-	const imports = extractImports(language, content, masked, lines, mode);
-	const ioHits = collectIoHits(path, language, content, masked, lines, imports, mode, jsx);
+	const resolve = (specifier: string): string | undefined => resolveImport(path, language, specifier, importIndex);
+	const imports: ResolvedImport[] = extractImportReferences(language, content, masked, (line) =>
+		formatEvidenceText(lines[line - 1] ?? "", mode),
+	).map((reference) => ({ ...reference, target: resolve(reference.specifier) }));
+	let commentFree: string[] | undefined;
+	// SQL text is read beside comments only when a database call needs it.
+	const commentFreeLines = (): string[] => {
+		commentFree ??= maskComments(content, language, jsx).split(/\r?\n/);
+		return commentFree;
+	};
+	const bindings = extractImportBindings(language, content, masked);
+	const moduleCalls = scanModuleCalls({
+		language: catalogLanguage(language),
+		masked,
+		bindings,
+		commentFreeLines,
+		resolveImport: (specifier) => {
+			const target = resolve(specifier);
+			return target === path ? undefined : target;
+		},
+	});
+	const ioHits = collectIoHits(
+		path,
+		language,
+		masked,
+		lines,
+		imports,
+		bindings,
+		moduleCalls.lines,
+		mode,
+		commentFreeLines,
+	);
 	const isEntry =
 		/(?:^|\/)(?:cli|main|server)\.[cm]?[jt]s$/.test(path) ||
 		(language === "Rust" && /\bfn\s+main\s*\(/.test(masked)) ||
@@ -826,7 +862,12 @@ function analyzeSourceFile(
 		componentId: "",
 		imports,
 		ioHits,
+		clients: moduleCalls.clients,
 	};
+}
+
+function catalogLanguage(language: string): CatalogLanguage {
+	return language === "Python" ? "python" : language === "Rust" ? "rust" : "js";
 }
 
 function hasPythonMain(content: string, masked: string): boolean {
@@ -906,24 +947,121 @@ function maskNonCode(content: string, language: string, jsx: boolean): string {
 	// Preserve byte-independent JS string offsets and line numbers while ignoring comments and string payloads.
 	// Templates are intentionally masked in full; evaluating their expressions is outside this scanner's scope.
 	if (language === "JavaScript" || language === "TypeScript") return maskJsTs(content, "all", jsx);
-	const pattern =
-		language === "Python"
-			? /"""[\s\S]*?(?:"""|$)|'''[\s\S]*?(?:'''|$)|"(?:\\[\s\S]|[^"\\])*"|'(?:\\[\s\S]|[^'\\])*'|#[^\n]*/g
-			: /\bb?r(#*)"[\s\S]*?"\1|"(?:\\[\s\S]|[^"\\])*"|'(?:\\.|[^'\\])'|\/\*[\s\S]*?\*\/|\/\/[^\n]*/g;
-	return content.replace(pattern, (match) => match.replace(/[^\r\n]/g, " "));
+	return maskRanges(content, literalRanges(content, language === "Python"));
 }
 
 function maskComments(content: string, language: string, jsx: boolean): string {
 	if (language === "JavaScript" || language === "TypeScript") return maskJsTs(content, "comments", jsx);
-	if (language === "Python") {
-		const pattern =
-			/"""[\s\S]*?(?:"""|$)|'''[\s\S]*?(?:'''|$)|"(?:\\[\s\S]|[^"\\])*"|'(?:\\[\s\S]|[^'\\])*'|#[^\n]*/g;
-		return content.replace(pattern, (match) => (match.startsWith("#") ? match.replace(/[^\r\n]/g, " ") : match));
-	}
-	const pattern = /\bb?r(#*)"[\s\S]*?"\1|"(?:\\[\s\S]|[^"\\])*"|'(?:\\.|[^'\\])'|\/\*[\s\S]*?\*\/|\/\/[^\n]*/g;
-	return content.replace(pattern, (match) =>
-		match.startsWith("//") || match.startsWith("/*") ? match.replace(/[^\r\n]/g, " ") : match,
+	return maskRanges(
+		content,
+		literalRanges(content, language === "Python").filter((range) => range.comment),
 	);
+}
+
+/** A string or comment literal in Python or Rust source, as a half-open offset range. */
+interface LiteralRange {
+	start: number;
+	end: number;
+	comment: boolean;
+}
+
+function maskRanges(content: string, ranges: readonly LiteralRange[]): string {
+	if (ranges.length === 0) return content;
+	const out: string[] = [];
+	let last = 0;
+	for (const { start, end } of ranges) {
+		out.push(content.slice(last, start), content.slice(start, end).replace(/[^\r\n]/g, " "));
+		last = end;
+	}
+	out.push(content.slice(last));
+	return out.join("");
+}
+
+/**
+ * Strings and comments, left to right, as a global replace with these regular expressions would find them:
+ * Python `"""[\s\S]*?(?:"""|$)|'''[\s\S]*?(?:'''|$)|"(?:\\[\s\S]|[^"\\])*"|'(?:\\[\s\S]|[^'\\])*'|#[^\n]*`,
+ * Rust `\bb?r(#*)"[\s\S]*?"\1|"(?:\\[\s\S]|[^"\\])*"|'(?:\\.|[^'\\])'|\/\*[\s\S]*?\*\/|\/\/[^\n]*`.
+ * The regular expressions rescan to the end of the file from every quote of an unterminated `"\"\"\"...`,
+ * which is quadratic. Here each kind of unterminated literal is scanned once: once one fails, every later
+ * start of the same kind fails too.
+ */
+function literalRanges(content: string, python: boolean): LiteralRange[] {
+	const ranges: LiteralRange[] = [];
+	const len = content.length;
+	const unterminated = new Set<string>();
+	// The fewest hashes of a Rust raw string whose closing `"#...` is missing from the rest of the file.
+	let unterminatedRawHashes = Number.POSITIVE_INFINITY;
+	let i = 0;
+	const add = (end: number, comment: boolean): void => {
+		ranges.push({ start: i, end, comment });
+		i = end;
+	};
+	while (i < len) {
+		const ch = content[i];
+		if (python && (content.startsWith('"""', i) || content.startsWith("'''", i))) {
+			const close = content.indexOf(content.slice(i, i + 3), i + 3);
+			add(close === -1 ? len : close + 3, false);
+			continue;
+		}
+		if (python ? ch === "#" : ch === "/" && content[i + 1] === "/") {
+			const close = content.indexOf("\n", i);
+			add(close === -1 ? len : close, true);
+			continue;
+		}
+		if (!python && (ch === "b" || ch === "r") && !/\w/.test(content[i - 1] ?? "")) {
+			let open = ch === "b" ? i + 1 : i;
+			if (content[open] === "r") {
+				open++;
+				let hashes = 0;
+				while (content[open + hashes] === "#") hashes++;
+				if (content[open + hashes] === '"' && hashes < unterminatedRawHashes) {
+					const closing = `"${"#".repeat(hashes)}`;
+					const close = content.indexOf(closing, open + hashes + 1);
+					if (close !== -1) {
+						add(close + closing.length, false);
+						continue;
+					}
+					unterminatedRawHashes = hashes;
+				}
+			}
+		}
+		if (ch === '"' || (python && ch === "'")) {
+			if (!unterminated.has(ch)) {
+				const close = escapedStringEnd(content, i, ch);
+				if (close !== -1) {
+					add(close, false);
+					continue;
+				}
+				// Every later quote of this kind was escaped in this scan and resumes the same pairing.
+				unterminated.add(ch);
+			}
+		} else if (!python && ch === "'") {
+			const escaped = content[i + 1] === "\\" && i + 2 < len && !/[\n\r\u2028\u2029]/.test(content[i + 2]);
+			const width = escaped ? 4 : 3;
+			if (content[i + width - 1] === "'" && (escaped || (content[i + 1] !== "'" && content[i + 1] !== "\\"))) {
+				add(i + width, false);
+				continue;
+			}
+		} else if (!python && ch === "/" && content[i + 1] === "*" && !unterminated.has("/*")) {
+			const close = content.indexOf("*/", i + 2);
+			if (close !== -1) {
+				add(close + 2, true);
+				continue;
+			}
+			unterminated.add("/*");
+		}
+		i++;
+	}
+	return ranges;
+}
+
+/** End (exclusive) of the backslash-escaped string opened by `quote` at `start`, or -1 when it never closes. */
+function escapedStringEnd(content: string, start: number, quote: string): number {
+	for (let i = start + 1; i < content.length; i++) {
+		if (content[i] === "\\") i++;
+		else if (content[i] === quote) return i + 1;
+	}
+	return -1;
 }
 
 /** JSX context enclosing the scanner position; an empty stack is ordinary module code. */
@@ -943,6 +1081,9 @@ function maskJsTs(content: string, mode: "all" | "comments", jsx: boolean): stri
 	let i = 0;
 	let lastFlush = 0;
 	let regexAllowed = true;
+	// A `/` that does not close on its line marks the line as holding no regex literal from there on.
+	// Rescanning to the line end from every later `/` would be quadratic on lines like `/[/[/[...`.
+	let unclosedRegexLineEnd = 0;
 	const stack: JsxFrame[] = [];
 	const maskRange = (start: number, end: number): void => {
 		if (start > lastFlush) out.push(content.slice(lastFlush, start));
@@ -1035,7 +1176,7 @@ function maskJsTs(content: string, mode: "all" | "comments", jsx: boolean): stri
 			regexAllowed = false;
 			continue;
 		}
-		if (ch === "/" && regexAllowed) {
+		if (ch === "/" && regexAllowed && i >= unclosedRegexLineEnd) {
 			let j = i + 1;
 			let inClass = false;
 			let closed = false;
@@ -1064,6 +1205,7 @@ function maskJsTs(content: string, mode: "all" | "comments", jsx: boolean): stri
 				regexAllowed = false;
 				continue;
 			}
+			unclosedRegexLineEnd = j;
 		}
 		// `<` where an expression may start opens a JSX element (or fragment) unless it is a generic arrow function.
 		if (jsx && ch === "<" && regexAllowed && /[A-Za-z>]/.test(next ?? "") && !isTypeParameterList(content, i)) {
@@ -1111,60 +1253,57 @@ function maskJsTs(content: string, mode: "all" | "comments", jsx: boolean): stri
 	return out.join("");
 }
 
-function extractImports(
-	language: string,
-	content: string,
-	masked: string,
-	lines: string[],
-	mode: QuickAnalysisOptions["mode"],
-): ImportReference[] {
-	const references: ImportReference[] = [];
-	const pattern =
-		language === "Python"
-			? /\b(?:from\s+([.\w]+)\s+import|import\s+([\w.]+))/g
-			: language === "Rust"
-				? /\b(?:use\s+([\w:]+)|mod\s+(\w+)\s*;)/g
-				: /\b(?:from\s*["']([^"']+)["']|import\s*["']([^"']+)["']|(?:import|require)\s*\(\s*["']([^"']+)["']\s*\))/g;
-	let line = 1;
-	let cursor = 0;
-	for (const match of content.matchAll(pattern)) {
-		const offset = match.index;
-		if (!masked[offset]?.trim()) continue;
-		const specifier = match[1] || match[2] || match[3];
-		if (!specifier || specifier.length > 1_024) continue;
-		while (cursor < offset) if (content[cursor++] === "\n") line++;
-		references.push({ specifier, line, evidenceText: formatEvidenceText(lines[line - 1] ?? "", mode) });
+function createImportIndex(paths: readonly string[], manifests: readonly Manifest[]): ImportIndex {
+	const firstFileByDir = new Map<string, string>();
+	for (const path of [...paths].sort(compareText)) {
+		let slash = path.indexOf("/");
+		while (slash !== -1) {
+			const prefix = path.slice(0, slash);
+			if (!firstFileByDir.has(prefix)) firstFileByDir.set(prefix, path);
+			slash = path.indexOf("/", slash + 1);
+		}
 	}
-	return references;
+	return {
+		paths: new Set(paths),
+		firstFileByDir,
+		workspaces: manifests
+			.filter((manifest) => manifest.name)
+			.sort(
+				(a, b) =>
+					(b.name?.length ?? 0) - (a.name?.length ?? 0) ||
+					compareText(a.name ?? "", b.name ?? "") ||
+					compareText(a.directory, b.directory),
+			),
+		manifestsByDir: [...manifests].sort(
+			(a, b) => b.directory.length - a.directory.length || compareText(a.directory, b.directory),
+		),
+	};
 }
 
-function resolveImport(
-	file: SourceFile,
-	specifier: string,
-	files: Map<string, SourceFile>,
-	firstFileByDir: Map<string, SourceFile>,
-	workspaces: Manifest[],
-	manifestsByDir: Manifest[],
-): SourceFile | undefined {
+/** The project file an import specifier names, if it is a scanned source file. */
+function resolveImport(path: string, language: string, specifier: string, index: ImportIndex): string | undefined {
+	const files = index.paths;
 	const bases: string[] = [];
 	let fallbackManifestDir: string | undefined;
-	if (file.language === "Python") {
+	if (language === "Python") {
 		const dots = /^\.+/.exec(specifier)?.[0].length ?? 0;
 		const name = specifier.slice(dots).replace(/\./g, "/");
-		if (dots) bases.push(posix.join(posix.dirname(file.path), "../".repeat(dots - 1), name));
-		else bases.push(name, `src/${name}`, posix.join(posix.dirname(file.path), name));
-	} else if (file.language === "Rust") {
+		if (dots) bases.push(posix.join(posix.dirname(path), "../".repeat(dots - 1), name));
+		else bases.push(name, `src/${name}`, posix.join(posix.dirname(path), name));
+	} else if (language === "Rust") {
 		const packageRoot =
-			manifestsByDir.find((item) => item.directory && file.path.startsWith(`${item.directory}/`))?.directory ?? "";
+			index.manifestsByDir.find((item) => item.directory && path.startsWith(`${item.directory}/`))?.directory ?? "";
 		const segments = specifier.split("::");
 		if (segments[0] === "crate") bases.push(posix.join(packageRoot, "src", ...segments.slice(1)));
-		else if (segments[0] === "super") bases.push(posix.join(posix.dirname(file.path), "..", ...segments.slice(1)));
-		else if (segments[0] === "self") bases.push(posix.join(posix.dirname(file.path), ...segments.slice(1)));
-		else if (!specifier.includes("::")) bases.push(posix.join(posix.dirname(file.path), specifier));
+		else if (segments[0] === "super") bases.push(posix.join(posix.dirname(path), "..", ...segments.slice(1)));
+		else if (segments[0] === "self") bases.push(posix.join(posix.dirname(path), ...segments.slice(1)));
+		else if (!specifier.includes("::")) bases.push(posix.join(posix.dirname(path), specifier));
 	} else if (specifier.startsWith(".")) {
-		bases.push(posix.normalize(posix.join(posix.dirname(file.path), specifier)));
+		bases.push(posix.normalize(posix.join(posix.dirname(path), specifier)));
 	} else {
-		const manifest = workspaces.find((item) => specifier === item.name || specifier.startsWith(`${item.name}/`));
+		const manifest = index.workspaces.find(
+			(item) => specifier === item.name || specifier.startsWith(`${item.name}/`),
+		);
 		if (manifest?.name) {
 			const suffix = specifier.slice(manifest.name.length).replace(/^\//, "");
 			bases.push(
@@ -1184,17 +1323,17 @@ function resolveImport(
 			`${stem}/__init__.py`,
 			`${stem}/mod.rs`,
 		];
-		for (const candidate of candidates) {
-			const target = files.get(candidate);
-			if (target) return target;
-		}
-		if (file.language === "Rust") {
+		const found = candidates.find((candidate) => files.has(candidate));
+		if (found) return found;
+		if (language === "Rust") {
 			// A use path can end with a symbol rather than a module.
-			const parent = files.get(`${posix.dirname(base)}.rs`) ?? files.get(`${posix.dirname(base)}/mod.rs`);
+			const parent = [`${posix.dirname(base)}.rs`, `${posix.dirname(base)}/mod.rs`].find((candidate) =>
+				files.has(candidate),
+			);
 			if (parent) return parent;
 		}
 	}
-	return fallbackManifestDir ? firstFileByDir.get(fallbackManifestDir) : undefined;
+	return fallbackManifestDir ? index.firstFileByDir.get(fallbackManifestDir) : undefined;
 }
 
 const RESOURCES: Readonly<Record<string, Omit<FlowNode, "id" | "files">>> = {
@@ -1255,25 +1394,55 @@ const RESOURCES: Readonly<Record<string, Omit<FlowNode, "id" | "files">>> = {
 		description: "SQLite query patterns. Query direction is inferred from nearby SQL when available.",
 		technologies: ["SQLite"],
 	},
+	"network:database": {
+		label: "Databases",
+		kind: "store",
+		boundary: "network",
+		description:
+			"Calls on clients of known database drivers and ORMs. Direction is inferred from SQL text or method names.",
+		technologies: ["SQL", "Document and key-value stores"],
+	},
+	"network:queues": {
+		label: "Message queues",
+		kind: "external",
+		boundary: "network",
+		description: "Publish and consume calls on clients of known message-queue libraries.",
+		technologies: ["Queues"],
+	},
 };
 
-/** The package or top-level module an import specifier names, e.g. `@koa/router`, `node:http`, `flask`. */
-function moduleName(specifier: string, language: string): string {
-	if (language === "Python") return specifier.startsWith(".") ? specifier : (specifier.split(".")[0] ?? "");
-	if (language === "Rust") return specifier.split("::")[0] ?? "";
-	const parts = specifier.split("/");
-	return specifier.startsWith("@") ? parts.slice(0, 2).join("/") : (parts[0] ?? "");
+const JS_OPEN_CALL = /\bopen(?:Sync)?\s*\(/;
+const JS_WRITE_MODE = /,\s*["'](?:[wax]|r\+|a\+|w\+|as\+|rs\+)/g;
+const JS_READ_MODE = /,\s*["'](?:r|w\+|a\+|ax\+|wx\+)/g;
+const PYTHON_OPEN_CALL = /\bopen\s*\(/;
+const PYTHON_OPEN_MODE = /,\s*(?:mode\s*=\s*)?["']([rwaxbt+]+)["']/g;
+
+/**
+ * The first `argument` match after the first `call` on a line. One regex spanning both rescanned the rest of
+ * the line from every call start, which is quadratic on a line of repeated calls; any later call's arguments
+ * also follow the first call, so starting there finds the same match in one pass.
+ */
+function argumentAfterCall(line: string, call: RegExp, argument: RegExp): RegExpExecArray | null {
+	const start = call.exec(line);
+	if (!start) return null;
+	argument.lastIndex = start.index + start[0].length;
+	return argument.exec(line);
 }
 
+/**
+ * I/O hits of one file: the line rules below, plus the call chains `scanModuleCalls` classified by the module
+ * their root comes from. A line counts at most once per resource and direction.
+ */
 function collectIoHits(
 	path: string,
 	language: string,
-	content: string,
 	masked: string,
 	lines: string[],
 	importReferences: ImportReference[],
+	bindings: ReadonlyMap<string, ImportBinding>,
+	moduleCalls: readonly ModuleCallLine[],
 	mode: QuickAnalysisOptions["mode"],
-	jsx: boolean,
+	commentFreeLines: () => string[],
 ): IoHit[] {
 	const specifiers = importReferences.map((reference) => reference.specifier);
 	const imports = specifiers.join(" ");
@@ -1282,28 +1451,38 @@ function collectIoHits(
 	const rust = language === "Rust";
 	// Module checks compare whole specifiers, so `./refs` or `./http-utils` are not mistaken for fs or http.
 	const fsImported = js && specifiers.some((specifier) => FS_MODULES.has(specifier));
+	// A bare `open(` is the filesystem's only when imported from it; otherwise it is a local function.
+	const fsOpenImported = ["open", "openSync"].some((name) => FS_MODULES.has(bindings.get(name)?.module ?? ""));
 	const processImported = /child_process|cross-spawn|execa|subprocess|std::process/.test(imports);
 	const sdkImported = /anthropic|openai|google-genai|generative-ai|aws-sdk|groq|mistral|cohere/.test(imports);
 	const serverImported = specifiers.some((specifier) => SERVER_MODULES.has(moduleName(specifier, language)));
 	const sqliteImported = /sqlite|rusqlite/.test(imports);
-	const commentFreeLines = sqliteImported ? maskComments(content, language, jsx).split(/\r?\n/) : undefined;
+	// Next.js serves `pages/api/**` default exports and `app/**/route.*` method exports as HTTP handlers.
+	const nextApiPage = js && /(?:^|\/)pages\/api\//.test(path);
+	const nextRouteFile = js && /(?:^|\/)app\//.test(path) && /\/route\.[cm]?[jt]sx?$/.test(path);
 	const maskedLines = masked.split(/\r?\n/);
 	const hits = new Map<string, IoHit>();
+	let callIndex = 0;
 	for (let index = 0; index < maskedLines.length; index++) {
 		const code = maskedLines[index] ?? "";
 		if (!code.trim()) continue;
 		const original = lines[index] ?? "";
 		let sourceEvidence: FlowEvidence | undefined;
+		const connected = new Set<string>();
 		const connect = (
 			resource: string,
 			kind: FlowEdge["kind"],
 			incoming: boolean,
 			label: string,
 			confidence: FlowEdge["confidence"] = "detected",
+			via?: ImportedClient,
 		) => {
-			if (!RESOURCES[resource]) return;
+			const key = via
+				? `${via.target}\0${via.exportName}\0${via.client}\0${resource}:${kind}`
+				: `${resource}:${kind}`;
+			if (!RESOURCES[resource] || connected.has(key)) return;
+			connected.add(key);
 			sourceEvidence ??= { file: path, line: index + 1, text: formatEvidenceText(original, mode) };
-			const key = `${resource}:${kind}`;
 			const existing = hits.get(key);
 			if (existing) {
 				existing.count++;
@@ -1322,6 +1501,7 @@ function collectIoHits(
 					confidence,
 					count: 1,
 					evidence: [sourceEvidence],
+					via,
 				});
 			}
 		};
@@ -1363,26 +1543,28 @@ function collectIoHits(
 		if (
 			js &&
 			fsImported &&
-			/(?:(?<![.\w$])open(?:Sync)?|\b(?:fs|promises|fsPromises)\.open(?:Sync)?)\s*\(/.test(code)
+			((fsOpenImported && /(?<![.\w$])open(?:Sync)?\s*\(/.test(code)) ||
+				/\b(?:fs|promises|fsPromises)\.open(?:Sync)?\s*\(/.test(code))
 		) {
-			const writeFlags =
-				/\b(?:O_WRONLY|O_RDWR|O_CREAT|O_TRUNC|O_APPEND)\b/.test(code) ||
-				/\bopen(?:Sync)?\s*\([^\n]*?,\s*["'](?:[wax]|r\+|a\+|w\+|as\+|rs\+)[^"']*["']/.test(original);
-			const readFlags =
-				/\b(?:O_RDONLY|O_RDWR)\b/.test(code) ||
-				/\bopen(?:Sync)?\s*\([^\n]*?,\s*["'](?:r|w\+|a\+|ax\+|wx\+)[^"']*["']/.test(original) ||
-				!writeFlags;
+			const hasMode = (mode: RegExp): boolean => {
+				const match = argumentAfterCall(original, JS_OPEN_CALL, mode);
+				// The mode string must be closed somewhere later on the line.
+				return match !== null && /["']/.test(original.slice(match.index + match[0].length));
+			};
+			const writeFlags = /\b(?:O_WRONLY|O_RDWR|O_CREAT|O_TRUNC|O_APPEND)\b/.test(code) || hasMode(JS_WRITE_MODE);
+			const readFlags = /\b(?:O_RDONLY|O_RDWR)\b/.test(code) || hasMode(JS_READ_MODE) || !writeFlags;
 			if (readFlags) connect("host:filesystem", "read", true, "Reads files");
 			if (writeFlags) connect("host:filesystem", "write", false, "Writes files");
 		}
 		if (python && /\bopen\s*\(/.test(code)) {
-			const openMode = /\bopen\s*\([^\n]*?,\s*(?:mode\s*=\s*)?["']([rwaxbt+]+)["']/.exec(original)?.[1] ?? "r";
+			const openMode = argumentAfterCall(original, PYTHON_OPEN_CALL, PYTHON_OPEN_MODE)?.[1] ?? "r";
 			if (/[r+]/.test(openMode)) connect("host:filesystem", "read", true, "Reads files");
 			if (/[wax+]/.test(openMode)) connect("host:filesystem", "write", false, "Writes files");
 		}
 		if (
 			(js &&
-				/\b(?:fetch\s*\(|axios(?:\.(?:get|post|put|patch|delete|request))?\s*\(|(?:https?|http2)\.(?:get|request|connect)\s*\(|new\s+WebSocket\s*\()/.test(
+				// `.fetch(` on another object, such as a Hono app or a cache, is not the global fetch.
+				/(?<![.\w$])fetch\s*\(|\b(?:window|globalThis|self)\.fetch\s*\(|\b(?:axios(?:\.(?:get|post|put|patch|delete|request))?\s*\(|(?:https?|http2)\.(?:get|request|connect)\s*\(|new\s+WebSocket\s*\()/.test(
 					code,
 				)) ||
 			(python &&
@@ -1390,9 +1572,10 @@ function collectIoHits(
 			(rust && /\b(?:reqwest::(?:get|blocking::get)|TcpStream::connect)\s*\(/.test(code))
 		)
 			connect("network:services", "network", false, "Calls service");
+		// A generic `.send(` is classified only on a client object of a known SDK (see calls.ts), not by name.
 		if (
 			sdkImported &&
-			/\.(?:messages\.create|responses\.create|chat\.completions\.create|generateContent|generate_content|invoke_model|send)\s*\(/.test(
+			/\.(?:messages\.create|responses\.create|chat\.completions\.create|generateContent|generate_content|invoke_model)\s*\(/.test(
 				code,
 			)
 		) {
@@ -1414,7 +1597,7 @@ function collectIoHits(
 			(rust && /\b(?:TcpListener::bind|Server::bind)\s*\(/.test(code))
 		)
 			connect("network:clients", "input", true, "Accepts requests", "inferred");
-		const sqlSource = commentFreeLines?.[index] ?? code;
+		const sqlSource = sqliteImported ? (commentFreeLines()[index] ?? code) : code;
 		if (
 			sqliteImported &&
 			(/\.\s*(?:prepare|execute|executemany|query|run)\s*\(/.test(code) ||
@@ -1424,12 +1607,31 @@ function collectIoHits(
 				connect("host:database", "write", false, "Writes records", "inferred");
 			else connect("host:database", "read", true, "Queries records", "inferred");
 		}
+		if (
+			(nextApiPage && /^\s*export\s+default\b/.test(code)) ||
+			(nextRouteFile &&
+				/^\s*export\s+(?:async\s+)?(?:function|const)\s+(?:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\b/.test(code))
+		)
+			connect("network:clients", "input", true, "Accepts requests", "inferred");
+		while ((moduleCalls[callIndex]?.line ?? Number.POSITIVE_INFINITY) < index) callIndex++;
+		const calls = moduleCalls[callIndex]?.line === index ? moduleCalls[callIndex] : undefined;
+		for (const item of calls?.outcomes ?? [])
+			connect(item.resource, item.kind, item.incoming, item.label, item.confidence);
+		for (const { outcome: item, ...via } of calls?.imported ?? [])
+			connect(item.resource, item.kind, item.incoming, item.label, item.confidence, via);
 	}
 	return [...hits.values()];
 }
 
-function emitIoHits(file: SourceFile, nodes: Map<string, FlowNode>, edges: Map<string, FlowEdge>): void {
+function emitIoHits(
+	file: SourceFile,
+	nodes: Map<string, FlowNode>,
+	edges: Map<string, FlowEdge>,
+	files: ReadonlyMap<string, SourceFile>,
+): void {
 	for (const hit of file.ioHits) {
+		// A call on an imported name is I/O only when the imported file binds that name to a client of the kind assumed.
+		if (hit.via && files.get(hit.via.target)?.clients.get(hit.via.exportName) !== hit.via.client) continue;
 		if (!nodes.has(hit.resource)) {
 			const definition = RESOURCES[hit.resource];
 			if (!definition) continue;
@@ -1442,16 +1644,8 @@ function emitIoHits(file: SourceFile, nodes: Map<string, FlowNode>, edges: Map<s
 }
 
 function formatEvidenceText(rawLine: string, mode: QuickAnalysisOptions["mode"]): string {
-	const text = rawLine
-		.trim()
-		.replace(/[\p{Cc}\p{Cf}]/gu, "")
-		.replace(PRIVATE_KEY_HEADER, "[redacted]")
-		.replace(QUOTED_SECRET_ASSIGNMENT, '$1"[redacted]"')
-		.replace(QUERY_SECRET_PARAM, "$1[redacted]")
-		.replace(BASIC_AUTH_URL, "$1[redacted]@")
-		.replace(AUTH_SCHEME_VALUE, "$1[redacted]")
-		.replace(PROVIDER_SECRET_TOKEN, "[redacted]")
-		.slice(0, 240);
+	// The redactor omits text beyond its input budget; such a line is shown only as a placeholder.
+	const text = (redactSecrets(rawLine.trim().replace(/[\p{Cc}\p{Cf}]/gu, "")) ?? "[long line omitted]").slice(0, 240);
 	// Preserve existing freshness comparisons without carrying snippets beyond the scanner.
 	return mode === "predigest" ? `Static anchor digest: ${createHash("sha256").update(text).digest("hex")}` : text;
 }
